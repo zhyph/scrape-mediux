@@ -156,15 +156,24 @@ class FileWriter(CachedService):
 
         extractor = SetURLExtractor()
 
+        # Track keys written by this run only, so refreshing a pre-existing
+        # entry (the normal case on every re-run) isn't flagged as a
+        # collision - only two different items in this run mapping to the
+        # same metadata key is a genuine collision worth warning about.
+        keys_written_this_run: Set[str] = set()
+
         for key, item_yaml_data in data_to_write.items():
             parsed_item_yaml = self.yaml_service.load_from_string(item_yaml_data)
             if parsed_item_yaml:
-                collisions = set(file_data["metadata"]) & set(parsed_item_yaml)
+                new_keys = set(parsed_item_yaml)
+                collisions = new_keys & keys_written_this_run
                 if collisions:
                     self.logger.warning(
-                        f"Overwriting existing metadata key(s) {sorted(collisions)} "
-                        f"in '{file_name}' while merging data for '{key}'."
+                        f"Overwriting metadata key(s) {sorted(collisions)} in "
+                        f"'{file_name}': multiple scraped items this run map to "
+                        f"the same key while merging data for '{key}'."
                     )
+                keys_written_this_run.update(new_keys)
                 # Merge the parsed YAML content directly into metadata
                 # instead of nesting it under the key
                 file_data["metadata"].update(parsed_item_yaml)

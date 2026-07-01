@@ -3,6 +3,7 @@
 import types
 
 import pytest
+from selenium.common.exceptions import WebDriverException
 
 import modules.orchestrator as orchestrator_module
 
@@ -59,3 +60,38 @@ def test_cleanup_phase_summary_uses_logger_not_print(mocker, caplog, capsys):
     captured = capsys.readouterr()
     assert captured.out == ""
     assert any("Movie A" in record.getMessage() for record in caplog.records)
+
+
+def test_process_media_phase_recovers_from_webdriver_crash_and_continues(mocker):
+    """A browser-level crash (e.g. Chrome's 'tab crashed') on one item must not
+    abort the remaining items in the batch - it should trigger the same
+    driver-reinit/relogin recovery used for timeouts and move on."""
+    process_mock = mocker.patch(
+        "modules.media_processing.process_single_media_item",
+        side_effect=[WebDriverException("tab crashed"), None],
+    )
+    webdriver_manager = mocker.MagicMock()
+    login_manager = mocker.MagicMock()
+
+    orchestrator_module._process_media_phase(
+        media_ids_to_process=[
+            ("111", "Show A", "tmdb_id", "tv"),
+            ("222", "Show B", "tmdb_id", "tv"),
+        ],
+        folder_map_for_media={},
+        config=mocker.MagicMock(),
+        context=mocker.MagicMock(),
+        webdriver_manager=webdriver_manager,
+        login_manager=login_manager,
+        headless=True,
+        profile_path=None,
+        chromedriver_path=None,
+        username="user",
+        password="pass",
+        nickname="nick",
+    )
+
+    assert process_mock.call_count == 2
+    webdriver_manager.safe_quit_driver.assert_called_once()
+    webdriver_manager.init_driver.assert_called_once()
+    login_manager.login.assert_called_once()

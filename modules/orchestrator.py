@@ -11,7 +11,7 @@ import sys
 import time
 from typing import Tuple
 
-from selenium.common.exceptions import TimeoutException
+from selenium.common.exceptions import TimeoutException, WebDriverException
 from tqdm import tqdm
 from tqdm.contrib.logging import logging_redirect_tqdm
 from urllib3.exceptions import ReadTimeoutError
@@ -221,9 +221,9 @@ def _process_media_phase(
                     media_type_from_plex=media_type_from_plex,
                     context=context,
                 )
-            except (ReadTimeoutError, TimeoutException):
+            except (ReadTimeoutError, TimeoutException, WebDriverException) as e:
                 logger.error(
-                    "A timeout error occurred. Re-initializing WebDriver and logging in again."
+                    f"A WebDriver error occurred ({e}). Re-initializing WebDriver and logging in again."
                 )
                 webdriver_manager.safe_quit_driver()
                 webdriver_manager.init_driver(
