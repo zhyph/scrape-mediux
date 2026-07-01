@@ -23,7 +23,6 @@ class ConfigManager:
     """Manages configuration loading from multiple sources with priority."""
 
     def __init__(self):
-        self.config_path = FileSystemConstants.CONFIG_FILE_DEFAULT
         self.logger = logging.getLogger(__name__)
 
     def load_config_file(self, config_path: str) -> Dict[str, Any]:
@@ -91,6 +90,7 @@ class ConfigManager:
         default_val: Any = None,
         is_bool: bool = False,
         is_list: bool = False,
+        is_json: bool = False,
     ) -> Any:
         """
         Resolve configuration value from multiple sources in priority order:
@@ -107,6 +107,8 @@ class ConfigManager:
             default_val: Default value if none found
             is_bool: Whether the value should be treated as boolean
             is_list: Whether the value should be treated as a list
+            is_json: Whether an env var value should be parsed as a JSON string
+                (file/CLI values are assumed to already be parsed structures)
 
         Returns:
             Resolved configuration value
@@ -124,6 +126,14 @@ class ConfigManager:
                 return env_val.lower() in ["true", "1", "yes"]
             if is_list:
                 return [item.strip() for item in env_val.split(",")] if env_val else []
+            if is_json:
+                try:
+                    return json.loads(env_val)
+                except (TypeError, ValueError) as e:
+                    self.logger.warning(
+                        f"Failed to parse {env_var_name} as JSON: {e}"
+                    )
+                    return default_val
             return env_val
 
         # Priority 3: Configuration file
@@ -337,12 +347,12 @@ class ConfigManager:
         # Special modes
         parser.add_argument(
             "--copy_only",
-            action="store_true",
+            action=argparse.BooleanOptionalAction,
             help="Only copy files to the output_dir and exit",
         )
         parser.add_argument(
             "--disable_season_fix",
-            action="store_true",
+            action=argparse.BooleanOptionalAction,
             help="Disable automatic fix for malformed seasons YAML structure",
         )
 
@@ -356,12 +366,12 @@ class ConfigManager:
         # Cache management
         parser.add_argument(
             "--disable_cache",
-            action="store_true",
+            action=argparse.BooleanOptionalAction,
             help="Disable loading and saving of caches (fresh start each time)",
         )
         parser.add_argument(
             "--clear_cache",
-            action="store_true",
+            action=argparse.BooleanOptionalAction,
             help="Clear existing cache files before running",
         )
         parser.add_argument(
@@ -654,11 +664,12 @@ class ConfigManager:
                 is_bool=True,
             ),
             "namespace_configs": self._resolve_config_value(
-                arg_val=None,  # Only load from file
+                arg_val=None,  # Only load from file or env (no CLI flag)
                 env_var_name="NAMESPACE_CONFIGS",
                 config_key="namespace_configs",
                 file_config=file_config,
                 default_val=None,
+                is_json=True,
             ),
         }
 

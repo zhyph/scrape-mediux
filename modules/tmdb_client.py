@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
+from modules.base import WebAutomationConstants
 from modules.http_client import get_global_session
 from modules.intelligent_cache import get_cache_manager
 
@@ -87,12 +88,20 @@ class TMDBClient:
 
         session = get_global_session()
         try:
-            tv_response = session.get(tv_url, headers=self.headers)
+            tv_response = session.get(
+                tv_url,
+                headers=self.headers,
+                timeout=WebAutomationConstants.ELEMENT_WAIT_TIMEOUT_STANDARD,
+            )
         except Exception as e:
             self.logger.debug(f"Error checking TV endpoint for TMDB ID {media_id}: {e}")
 
         try:
-            movie_response = session.get(movie_url, headers=self.headers)
+            movie_response = session.get(
+                movie_url,
+                headers=self.headers,
+                timeout=WebAutomationConstants.ELEMENT_WAIT_TIMEOUT_STANDARD,
+            )
         except Exception as e:
             self.logger.debug(
                 f"Error checking movie endpoint for TMDB ID {media_id}: {e}"
@@ -169,7 +178,11 @@ class TMDBClient:
         url = f"{self.BASE_URL}/find/{media_id}?external_source={external_source}"
 
         session = get_global_session()
-        response = session.get(url, headers=self.headers)
+        response = session.get(
+            url,
+            headers=self.headers,
+            timeout=WebAutomationConstants.ELEMENT_WAIT_TIMEOUT_STANDARD,
+        )
         response.raise_for_status()
         data = response.json()
 
@@ -312,6 +325,8 @@ class TMDBClient:
         # Store in intelligent cache
         if tmdb_id and media_type:
             cache_manager.set_tmdb_id(media_id, external_source, tmdb_id, media_type)
+        else:
+            cache_manager.set_tmdb_id_not_found(media_id, external_source)
 
         self.logger.debug(
             f"TMDB ID for {external_source} {media_id}: {tmdb_id}, Media Type: {media_type}"

@@ -145,6 +145,11 @@ def configure_global_session(disable_ssl_verification: bool = False) -> None:
     global_session.configure(disable_ssl_verification=disable_ssl_verification)
 
     if disable_ssl_verification:
+        logger.warning(
+            "SSL certificate verification is DISABLED for all outgoing HTTP "
+            "requests (TMDB, Sonarr, Plex, Discord). Connections are vulnerable "
+            "to man-in-the-middle attacks while this is enabled."
+        )
         try:
             urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
             logger.debug("SSL certificate verification warnings suppressed")

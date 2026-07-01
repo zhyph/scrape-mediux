@@ -165,7 +165,7 @@ def _discover_media_phase(mediux_url, plex_url, plex_token, plex_libraries):
     except Exception as e:
         logger.error(f"Failed to retrieve media IDs: {e}")
         logger.info("Please check your Plex configuration and try again.")
-        _exit_with_error("", code=1)
+        _exit_with_error("", logger, code=1)
 
     if not media_ids_to_process:
         logger.info(
@@ -290,7 +290,7 @@ def _cleanup_phase(
                 if media_type == "movie"
                 else MediuxConfig.get_show_url(tmdb_id)
             )
-            print(f"   • {media_name} ({log_id_str}) - {url}")
+            logger.info(f"   • {media_name} ({log_id_str}) - {url}")
     else:
         logger.info("📋 No titles were updated - all content was up to date")
 
@@ -308,7 +308,7 @@ def _cleanup_phase(
     if truly_fixed_and_updated:
         logger.info(f"🔧 {len(truly_fixed_and_updated)} titles had YAML structure fixed:")
         for title in truly_fixed_and_updated:
-            print(f"   • {title}")
+            logger.info(f"   • {title}")
 
     # Performance summary
     logger.info(f"⏱️  Total processing time: {duration:.1f} seconds")

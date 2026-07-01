@@ -159,6 +159,12 @@ class FileWriter(CachedService):
         for key, item_yaml_data in data_to_write.items():
             parsed_item_yaml = self.yaml_service.load_from_string(item_yaml_data)
             if parsed_item_yaml:
+                collisions = set(file_data["metadata"]) & set(parsed_item_yaml)
+                if collisions:
+                    self.logger.warning(
+                        f"Overwriting existing metadata key(s) {sorted(collisions)} "
+                        f"in '{file_name}' while merging data for '{key}'."
+                    )
                 # Merge the parsed YAML content directly into metadata
                 # instead of nesting it under the key
                 file_data["metadata"].update(parsed_item_yaml)

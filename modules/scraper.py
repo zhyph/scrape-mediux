@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import time
+from contextlib import contextmanager
 from typing import Dict, List, Optional, Tuple
 from selenium import webdriver
 from selenium.common.exceptions import (
@@ -67,7 +68,6 @@ class WebDriverManager:
         options.add_argument("--disable-extensions")
         options.add_argument("--disable-plugins")
         options.add_argument("--disable-images")  # Speed up page loads
-        options.add_argument("--disable-javascript-harness")
         options.add_argument("--disable-component-extensions-with-background-pages")
         options.add_argument("--disable-background-timer-throttling")
         options.add_argument("--disable-backgrounding-occluded-windows")
@@ -89,7 +89,6 @@ class WebDriverManager:
         options.add_argument("--disable-component-update")
         options.add_argument("--disable-domain-reliability")
         options.add_argument("--disable-client-side-phishing-detection")
-        options.add_argument("--disable-component-extensions-with-background-pages")
 
         # Memory and resource management
         options.add_argument("--max_old_space_size=4096")
@@ -219,6 +218,13 @@ class WebDriverManager:
 
         except Exception as e:
             self.logger.error(f"Failed to initialize WebDriver after all retries: {e}")
+            if driver is not None:
+                try:
+                    driver.quit()
+                except Exception as quit_error:
+                    self.logger.warning(
+                        f"Error quitting partially-initialized WebDriver: {quit_error}"
+                    )
             raise
 
     def safe_quit_driver(self) -> None:
@@ -359,6 +365,15 @@ class MediuxScraper:
         self.logger = logging.getLogger(__name__)
         self.cache_manager = get_cache_manager()
 
+    @contextmanager
+    def _instant_check(self, driver: WebDriver):
+        """Temporarily disable implicit wait so find_elements() checks return instantly."""
+        driver.implicitly_wait(0)
+        try:
+            yield
+        finally:
+            driver.implicitly_wait(WebAutomationConstants.IMPLICIT_WAIT_TIMEOUT)
+
     def get_media_url_and_texts(
         self, media_type: str, tmdb_id: str
     ) -> Tuple[str, str, str]:
@@ -400,60 +415,55 @@ class MediuxScraper:
             media_type: Type of media being processed
             tmdb_id: TMDB ID being processed
         """
-        # Temporarily disable implicit wait for instant checks
-        original_implicit = WebAutomationConstants.IMPLICIT_WAIT_TIMEOUT
-        driver.implicitly_wait(0)
-
         try:
-            update_toast_xpath = f"//li[contains(@class, 'toast')]//div[contains(text(), '{updating_text}')]"
-            success_toast_xpath = f"//li[contains(@class, 'toast')]//div[contains(text(), '{success_text}')]"
+            with self._instant_check(driver):
+                update_toast_xpath = f"//li[contains(@class, 'toast')]//div[contains(text(), '{updating_text}')]"
+                success_toast_xpath = f"//li[contains(@class, 'toast')]//div[contains(text(), '{success_text}')]"
 
-            # Quick initial check
-            update_elements = driver.find_elements(By.XPATH, update_toast_xpath)
-            success_elements = driver.find_elements(By.XPATH, success_toast_xpath)
-
-            if update_elements:
-                toast_text = update_elements[0].text
-                self.logger.debug(f"Page updating: '{toast_text}'")
-                self.logger.debug(
-                    f"Waiting for update completion for {media_type} {tmdb_id}..."
-                )
-
-                # Optimized polling using Selenium's WebDriverWait for clean implementation
-                wait = WebDriverWait(
-                    driver,
-                    WebAutomationConstants.PROCESS_WAIT_TIMEOUT,
-                )
-                wait.until(
-                    lambda d: len(d.find_elements(By.XPATH, success_toast_xpath)) > 0
-                )
-
-                # Final state check
+                # Quick initial check
+                update_elements = driver.find_elements(By.XPATH, update_toast_xpath)
                 success_elements = driver.find_elements(By.XPATH, success_toast_xpath)
-                if success_elements:
+
+                if update_elements:
+                    toast_text = update_elements[0].text
+                    self.logger.debug(f"Page updating: '{toast_text}'")
                     self.logger.debug(
-                        f"Update successful: '{success_elements[0].text}'"
-                    )
-                else:
-                    self.logger.debug(
-                        f"Update process completed for {media_type} {tmdb_id}"
+                        f"Waiting for update completion for {media_type} {tmdb_id}..."
                     )
 
-                # Minimal sleep after update completion
-                time.sleep(WebAutomationConstants.BRIEF_DELAY)
-
-            else:
-                if success_elements:
-                    self.logger.debug(
-                        f"Update successful: '{success_elements[0].text}'"
+                    # Optimized polling using Selenium's WebDriverWait for clean implementation
+                    wait = WebDriverWait(
+                        driver,
+                        WebAutomationConstants.PROCESS_WAIT_TIMEOUT,
                     )
+                    wait.until(
+                        lambda d: len(d.find_elements(By.XPATH, success_toast_xpath)) > 0
+                    )
+
+                    # Final state check
+                    success_elements = driver.find_elements(By.XPATH, success_toast_xpath)
+                    if success_elements:
+                        self.logger.debug(
+                            f"Update successful: '{success_elements[0].text}'"
+                        )
+                    else:
+                        self.logger.debug(
+                            f"Update process completed for {media_type} {tmdb_id}"
+                        )
+
+                    # Minimal sleep after update completion
+                    time.sleep(WebAutomationConstants.BRIEF_DELAY)
+
                 else:
-                    self.logger.debug(f"No update needed for {media_type} {tmdb_id}")
+                    if success_elements:
+                        self.logger.debug(
+                            f"Update successful: '{success_elements[0].text}'"
+                        )
+                    else:
+                        self.logger.debug(f"No update needed for {media_type} {tmdb_id}")
 
         except Exception as e:
             self.logger.warning(f"Error while waiting for update process: {e}")
-        finally:
-            driver.implicitly_wait(original_implicit)
 
     def wait_for_refresh_completion(
         self, driver: WebDriver, media_type: str, tmdb_id: str
@@ -466,52 +476,47 @@ class MediuxScraper:
             media_type: Type of media being processed
             tmdb_id: TMDB ID being processed
         """
-        # Temporarily disable implicit wait for instant checks
-        original_implicit = WebAutomationConstants.IMPLICIT_WAIT_TIMEOUT
-        driver.implicitly_wait(0)
-
         try:
-            self.logger.debug(
-                f"Checking for refresh operations on {media_type} {tmdb_id}..."
-            )
-
-            refresh_spinner_xpath = "//svg[contains(@class, 'lucide-refresh-cw') and contains(@class, 'animate-spin')]"
-
-            # Quick initial check
-            spinner_elements = driver.find_elements(By.XPATH, refresh_spinner_xpath)
-
-            if spinner_elements:
+            with self._instant_check(driver):
                 self.logger.debug(
-                    f"Page status: Refresh in progress for {media_type} {tmdb_id}"
-                )
-                self.logger.debug(
-                    f"Detected refresh operation for {media_type} {tmdb_id}, waiting for completion..."
+                    f"Checking for refresh operations on {media_type} {tmdb_id}..."
                 )
 
-                # Optimized polling using Selenium's WebDriverWait for clean implementation
-                wait = WebDriverWait(
-                    driver,
-                    WebAutomationConstants.PROCESS_WAIT_TIMEOUT,
-                )
-                wait.until(
-                    lambda d: len(d.find_elements(By.XPATH, refresh_spinner_xpath)) == 0
-                )
+                refresh_spinner_xpath = "//svg[contains(@class, 'lucide-refresh-cw') and contains(@class, 'animate-spin')]"
 
-                self.logger.debug(
-                    f"Page status: Refresh completed for {media_type} {tmdb_id}"
-                )
-                time.sleep(
-                    WebAutomationConstants.BRIEF_DELAY
-                )  # Minimal post-refresh pause
-            else:
-                self.logger.debug(
-                    f"Page status: No refresh operation detected for {media_type} {tmdb_id}"
-                )
+                # Quick initial check
+                spinner_elements = driver.find_elements(By.XPATH, refresh_spinner_xpath)
+
+                if spinner_elements:
+                    self.logger.debug(
+                        f"Page status: Refresh in progress for {media_type} {tmdb_id}"
+                    )
+                    self.logger.debug(
+                        f"Detected refresh operation for {media_type} {tmdb_id}, waiting for completion..."
+                    )
+
+                    # Optimized polling using Selenium's WebDriverWait for clean implementation
+                    wait = WebDriverWait(
+                        driver,
+                        WebAutomationConstants.PROCESS_WAIT_TIMEOUT,
+                    )
+                    wait.until(
+                        lambda d: len(d.find_elements(By.XPATH, refresh_spinner_xpath)) == 0
+                    )
+
+                    self.logger.debug(
+                        f"Page status: Refresh completed for {media_type} {tmdb_id}"
+                    )
+                    time.sleep(
+                        WebAutomationConstants.BRIEF_DELAY
+                    )  # Minimal post-refresh pause
+                else:
+                    self.logger.debug(
+                        f"Page status: No refresh operation detected for {media_type} {tmdb_id}"
+                    )
 
         except Exception as e:
             self.logger.warning(f"Error while waiting for refresh spinner: {e}")
-        finally:
-            driver.implicitly_wait(original_implicit)
 
     def _apply_user_exclusions(
         self,
@@ -600,25 +605,21 @@ class MediuxScraper:
         Returns:
             WebElement of the selected YAML button or None
         """
-        original_implicit = WebAutomationConstants.IMPLICIT_WAIT_TIMEOUT
-        driver.implicitly_wait(0)
-
         try:
-            quick_buttons = driver.find_elements(By.XPATH, yaml_xpath)
-            if not quick_buttons:
-                self.logger.debug(
-                    "No YAML buttons found instantly, likely no YAML available"
-                )
-                return None
-            all_yaml_buttons = WebDriverWait(
-                driver,
-                WebAutomationConstants.ELEMENT_WAIT_TIMEOUT_STANDARD,
-            ).until(EC.presence_of_all_elements_located((By.XPATH, yaml_xpath)))
+            with self._instant_check(driver):
+                quick_buttons = driver.find_elements(By.XPATH, yaml_xpath)
+                if not quick_buttons:
+                    self.logger.debug(
+                        "No YAML buttons found instantly, likely no YAML available"
+                    )
+                    return None
+                all_yaml_buttons = WebDriverWait(
+                    driver,
+                    WebAutomationConstants.ELEMENT_WAIT_TIMEOUT_STANDARD,
+                ).until(EC.presence_of_all_elements_located((By.XPATH, yaml_xpath)))
         except TimeoutException:
             self.logger.warning("No YAML buttons found on the page.")
             return None
-        finally:
-            driver.implicitly_wait(original_implicit)
 
         if not all_yaml_buttons:
             self.logger.warning("No YAML buttons found on the page.")
@@ -648,8 +649,7 @@ class MediuxScraper:
         self, driver: WebDriver, tmdb_id: str, media_type: str
     ) -> bool:
         """Return True if the page shows 'No Sets Available.' and YAML scraping should be skipped."""
-        try:
-            driver.implicitly_wait(0)
+        with self._instant_check(driver):
             no_sets = driver.find_elements(
                 By.XPATH, "//div[text()='No Sets Available.']"
             )
@@ -658,8 +658,6 @@ class MediuxScraper:
                     f"No Sets Available for {media_type} {tmdb_id} - skipping waits"
                 )
                 return True
-        finally:
-            driver.implicitly_wait(WebAutomationConstants.IMPLICIT_WAIT_TIMEOUT)
         return False
 
     def _click_and_extract_yaml(
@@ -787,6 +785,7 @@ class MediuxScraper:
                     retry_on_yaml_failure=False,
                     preferred_users=preferred_users,
                     excluded_users=excluded_users,
+                    direct_url=direct_url,
                 )
 
             self.logger.error(

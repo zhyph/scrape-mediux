@@ -131,11 +131,12 @@ class YAMLDataFilter(CachedService):
                     if not field_should_be_removed:
                         if isinstance(value, (dict, list)):
                             filtered_value = filter_recursive(value, new_path)
-                            # Only add the key if the filtered value is not None and not empty
-                            if filtered_value is not None and not (
-                                isinstance(filtered_value, dict)
-                                and len(filtered_value) == 0
-                            ):
+                            # Keep the key whenever filter_recursive returned a
+                            # value: an empty dict here is a deliberate
+                            # placeholder (e.g. a season/episode entry that
+                            # lost all its fields to filtering), not a signal
+                            # to drop the key.
+                            if filtered_value is not None:
                                 filtered_dict[key] = filtered_value
                         else:
                             # For leaf values, add them directly since we've already checked the key path
@@ -445,14 +446,16 @@ class DataComparisonEngine(CachedService):
                     yaml_data=parsed_wrapper,
                     remove_paths=remove_paths,
                 )
-                if not parsed_wrapper or (
-                    isinstance(parsed_wrapper, dict)
-                    and len(parsed_wrapper) == 1
-                    and parsed_wrapper.get("_filtered_empty_")
-                ):
-                    if isinstance(parsed_wrapper, dict) and parsed_wrapper.get(
-                        "_filtered_empty_"
-                    ):
+                filtered_empty = False
+                if isinstance(parsed_wrapper, dict) and len(parsed_wrapper) == 1:
+                    only_value = next(iter(parsed_wrapper.values()))
+                    filtered_empty = (
+                        isinstance(only_value, dict)
+                        and only_value.get("_filtered_empty_") is True
+                    )
+
+                if not parsed_wrapper or filtered_empty:
+                    if filtered_empty:
                         self.logger.info(
                             f"Filtering resulted in empty structure for '{media_name}' (TMDB: {tmdb_id}) - marked as filtered empty"
                         )

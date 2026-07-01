@@ -403,12 +403,15 @@ class MediaProcessingPipeline:
         )
 
         if filtered_yaml:
-            # Check if the filtered result is marked as filtered empty
-            is_filtered_empty = (
-                isinstance(filtered_yaml, dict)
-                and len(filtered_yaml) == 1
-                and filtered_yaml.get("_filtered_empty_") is True
-            )
+            # Check if the filtered result is marked as filtered empty (the
+            # marker is nested under the single media-ID key, not top-level)
+            is_filtered_empty = False
+            if isinstance(filtered_yaml, dict) and len(filtered_yaml) == 1:
+                only_value = next(iter(filtered_yaml.values()))
+                is_filtered_empty = (
+                    isinstance(only_value, dict)
+                    and only_value.get("_filtered_empty_") is True
+                )
 
             if is_filtered_empty:
                 return self._handle_filtered_empty_case(

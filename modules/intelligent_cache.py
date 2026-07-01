@@ -152,8 +152,6 @@ class IntelligentCache:
     def _check_memory_usage(self):
         """Check memory usage and trigger cleanup if necessary."""
         try:
-            import os
-
             import psutil
 
             # Get current process memory usage
@@ -176,13 +174,7 @@ class IntelligentCache:
         """Force cleanup to reduce memory usage."""
         with self.lock:
             # Remove expired entries first
-            expired_keys = []
-            for key, entry in self.cache.items():
-                if entry.is_expired():
-                    expired_keys.append(key)
-
-            for key in expired_keys:
-                del self.cache[key]
+            self.cleanup_expired()
 
             # If still over memory limit, remove least recently used items
             target_size = int(self.max_size * self.MEMORY_CLEANUP_TARGET_RATIO)
@@ -379,6 +371,10 @@ class NamespaceCache:
 
                 self.logger.debug(f"Loading intelligent cache from {filepath}")
 
+                # pickle.load executes arbitrary code if filepath's contents
+                # are attacker-controlled. Safe only because this file is
+                # written exclusively by this program (see save_to_file) and
+                # never sourced from a shared or untrusted location.
                 with open(filepath, "rb") as f:
                     cache_data = pickle.load(f)
 
@@ -437,8 +433,15 @@ class CacheManager:
 
     @staticmethod
     def _make_cache_key(*parts: Any) -> str:
-        """Create a consistent colon-joined cache key, replacing None with 'none'."""
-        return ":".join(str(p) if p is not None else "none" for p in parts)
+        """Create a consistent cache key, replacing None with 'none'.
+
+        Parts are joined with the ASCII unit separator (\\x1f) rather than a
+        printable character like ':' so a separator embedded in one part
+        (e.g. a media title like 'Show: Special') can't shift into the
+        position of the join separator and collide with a different part
+        split.
+        """
+        return "\x1f".join(str(p) if p is not None else "none" for p in parts)
 
     def __init__(
         self,
@@ -500,6 +503,12 @@ class CacheManager:
         cache_key = self._make_cache_key(external_source, media_id)
         self.cache.set("tmdb_api", cache_key, (tmdb_id, media_type))
         self.logger.debug(f"Cached TMDB ID: {external_source}:{media_id} -> {tmdb_id}")
+
+    def set_tmdb_id_not_found(self, media_id: str, external_source: str):
+        """Cache a failed TMDB lookup for a short TTL to avoid re-querying every run."""
+        cache_key = self._make_cache_key(external_source, media_id)
+        self.cache.set("tmdb_api", cache_key, (None, None), ttl=86400)
+        self.logger.debug(f"Cached TMDB not-found: {external_source}:{media_id}")
 
     def get_sonarr_status(
         self, media_name: str, tmdb_id: Optional[str]

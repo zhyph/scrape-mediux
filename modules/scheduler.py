@@ -57,7 +57,10 @@ def schedule_run(*, cron_expression: str, args_dict: dict) -> None:
 
                 run(**args_dict)
             except Exception as e:
-                logger.error(f"Error during scheduled run: {e}")
+                logger.error(f"Error during scheduled run: {e}", exc_info=True)
+            # Re-anchor to the current time so an overrun run skips any
+            # missed interval(s) instead of immediately catching up.
+            cron_iter = croniter(cron_expression, datetime.now())
             next_run_time = cron_iter.get_next(datetime)
             logger.info(f"Next scheduled run at: {next_run_time}")
         sleep(60)

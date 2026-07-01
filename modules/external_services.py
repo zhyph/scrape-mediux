@@ -156,9 +156,14 @@ class SonarrClient:
         if cached_result:
             return cached_result
 
-        url = f"{self.endpoint}/api/v3/series/lookup?term={media_name}"
+        url = f"{self.endpoint}/api/v3/series/lookup"
         session = get_global_session()
-        response = session.get(url, headers=self.headers)
+        response = session.get(
+            url,
+            headers=self.headers,
+            params={"term": media_name},
+            timeout=WebAutomationConstants.ELEMENT_WAIT_TIMEOUT_STANDARD,
+        )
         response.raise_for_status()
         data = response.json()
 
@@ -255,13 +260,18 @@ class PlexClient:
                 continue
 
             try:
-                for item in library.all():
+                items = library.all()
+            except Exception as e:
+                self.logger.error(f"Error scanning library '{lib_name}': {e}")
+                continue
+
+            for item in items:
+                try:
                     media_name = item.title
                     media_type = "tv" if library.type == "show" else library.type
                     id_to_use, source = None, None
 
                     self.logger.debug(f"Processing item: {media_name} ({media_type})")
-                    self.logger.debug(f"Item details: {item.__dict__}")
                     self.logger.debug(
                         f"GUIDs for '{media_name}': {[g.id for g in item.guids]}"
                     )
@@ -306,9 +316,11 @@ class PlexClient:
                             f"Supported IDs: TVDB, TMDB, IMDB. Found: {[g.id for g in item.guids]}. "
                             f"Consider changing the agent or opening an issue on GitHub."
                         )
-            except Exception as e:
-                self.logger.error(f"Error scanning library '{lib_name}': {e}")
-                continue
+                except Exception as e:
+                    self.logger.error(
+                        f"Error processing item in library '{lib_name}': {e}"
+                    )
+                    continue
 
         self.logger.info(f"Found {len(media_ids)} media IDs from Plex.")
         result = (media_ids, folder_map)

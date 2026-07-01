@@ -35,6 +35,19 @@ def main():
     # Parse configuration
     app_settings = config_manager.parse_arguments_and_load_config()
 
+    # Handle copy-only mode (needs no Mediux/Plex credentials, so it runs
+    # before validate_config)
+    if app_settings.get("copy_only"):
+        if not app_settings["output_dir"]:
+            logger.error("No output_dir specified for --copy_only mode.")
+            exit(1)
+        from modules.file_manager import FileWriter
+
+        file_writer = FileWriter()
+        file_writer._copy_to_output_dir(app_settings["output_dir"])
+        logger.info("Copy-only mode complete. Exiting.")
+        exit(0)
+
     # Validate configuration (raises ValueError with a clear message on failure)
     try:
         config_manager.validate_config(app_settings)
@@ -48,18 +61,6 @@ def main():
     configure_global_session(
         disable_ssl_verification=app_settings.get("disable_ssl_verification", False)
     )
-
-    # Handle copy-only mode
-    if app_settings.get("copy_only"):
-        if not app_settings["output_dir"]:
-            logger.error("No output_dir specified for --copy_only mode.")
-            exit(1)
-        from modules.file_manager import FileWriter
-
-        file_writer = FileWriter()
-        file_writer._copy_to_output_dir(app_settings["output_dir"])
-        logger.info("Copy-only mode complete. Exiting.")
-        exit(0)
 
     # Set timezone if provided
     if app_settings.get("tz"):
