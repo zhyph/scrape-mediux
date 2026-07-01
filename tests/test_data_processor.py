@@ -1,6 +1,58 @@
 """Regression tests for YAML filtering correctness in data_processor.py."""
 
-from modules.data_processor import DataComparisonEngine, YAMLDataFilter
+from modules.data_processor import (
+    DataComparisonEngine,
+    YAMLDataFilter,
+    YAMLStructureProcessor,
+)
+
+
+def test_detect_mismatched_top_level_key_flags_wrong_title():
+    """MediUX has been observed serving a completely different title's poster
+    set on a media item's page (e.g. a sequel/prequel). A non-null top-level
+    key that doesn't match the requested ID must be flagged so the caller can
+    skip it instead of writing the wrong title's data to Kometa."""
+    processor = YAMLStructureProcessor()
+    yaml_string = (
+        "  762509: # Mufasa: The Lion King (2024) Poster by someone on MediUX.\n"
+        "    url_poster: https://example.com/poster.jpg\n"
+    )
+
+    result = processor.detect_mismatched_top_level_key(
+        yaml_string=yaml_string, expected_id="420818"
+    )
+
+    assert result is not None
+    actual_key, comment = result
+    assert actual_key == "762509"
+    assert "Mufasa" in comment
+
+
+def test_detect_mismatched_top_level_key_ignores_matching_key():
+    """A top-level key that matches the expected ID is correct data and must
+    not be flagged."""
+    processor = YAMLStructureProcessor()
+    yaml_string = "420818:\n  url_poster: https://example.com/poster.jpg\n"
+
+    result = processor.detect_mismatched_top_level_key(
+        yaml_string=yaml_string, expected_id="420818"
+    )
+
+    assert result is None
+
+
+def test_detect_mismatched_top_level_key_ignores_null_key():
+    """A null top-level key is handled separately by remap_null_top_level_key
+    (the content is legitimately correct, just missing a label) and must not
+    be flagged as a mismatch here."""
+    processor = YAMLStructureProcessor()
+    yaml_string = "null:\n  url_poster: https://example.com/poster.jpg\n"
+
+    result = processor.detect_mismatched_top_level_key(
+        yaml_string=yaml_string, expected_id="420818"
+    )
+
+    assert result is None
 
 
 def test_filter_yaml_data_by_paths_marks_fully_filtered_media_as_empty():

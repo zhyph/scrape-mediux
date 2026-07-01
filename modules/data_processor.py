@@ -340,6 +340,54 @@ class YAMLStructureProcessor(CachedService):
             )
             return yaml_string, False
 
+    def detect_mismatched_top_level_key(
+        self, yaml_string: str, expected_id: str
+    ) -> Optional[Tuple[str, str]]:
+        """
+        Detect a non-null top-level key that doesn't match the expected
+        media ID. Unlike the null-key case (where Mediux has the right
+        content but no ID to label it with, safe to remap), a mismatched
+        non-null key has been observed to mean Mediux served an entirely
+        different title's poster set on this page (e.g. a sequel/prequel
+        or a same-named show) - the content itself is wrong, not just its
+        label. Remapping it would mislabel wrong content as correct, so
+        callers should skip the data instead.
+
+        Args:
+            yaml_string: Raw YAML string returned by the scraper.
+            expected_id: The ID we expected as the top-level key
+                         (tvdb_id for TV, tmdb_id for movies).
+
+        Returns:
+            Tuple of (actual_key, inline_comment_or_empty_string) if a
+            mismatch is detected, otherwise None.
+        """
+        if not yaml_string or not expected_id:
+            return None
+
+        try:
+            parsed = self.yaml_service.load_from_string(yaml_string)
+            if not isinstance(parsed, dict) or len(parsed) != 1:
+                return None
+
+            actual_key = next(iter(parsed.keys()))
+            if actual_key is None or str(actual_key) == str(expected_id):
+                return None
+
+            comment_match = re.search(
+                rf"^\s*{re.escape(str(actual_key))}:\s*#\s*(.*)$",
+                yaml_string,
+                re.MULTILINE,
+            )
+            comment = comment_match.group(1).strip() if comment_match else ""
+            return str(actual_key), comment
+
+        except Exception as e:
+            self.logger.error(
+                f"Failed to check top-level key for expected id '{expected_id}': {e}"
+            )
+            return None
+
 
 class DataComparisonEngine(CachedService):
     """Handles comparison of YAML data and change detection."""

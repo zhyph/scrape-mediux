@@ -301,6 +301,24 @@ class MediaProcessingPipeline:
                 f"🔑 Null key remapped to '{expected_id}' for '{media_name}' (TMDB: {tmdb_id})."
             )
 
+        # Reject content keyed for a different title (e.g. Mediux serving a
+        # sequel/prequel's poster set on this page) - the content itself is
+        # wrong, not just its label, so it must not be written to Kometa.
+        mismatch = structure_processor.detect_mismatched_top_level_key(
+            yaml_string=new_raw_yaml,
+            expected_id=expected_id,
+        )
+        if mismatch:
+            actual_key, comment = mismatch
+            logger.error(
+                f"⛔ Mediux returned content keyed '{actual_key}' instead of "
+                f"expected '{expected_id}' for '{media_name}' (TMDB: {tmdb_id}) - "
+                f"likely a different title's poster set. Skipping to avoid "
+                f"writing mismatched data to Kometa."
+                + (f" (Set info: {comment})" if comment else "")
+            )
+            return None
+
         # Process YAML structure for TV shows if needed
         if media_type == "tv":
             is_malformed = self._check_tv_yaml_structure(new_raw_yaml, media_name)
