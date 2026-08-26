@@ -1,0 +1,45 @@
+# Ruff configuration for scrape-mediux.
+#
+# The rule set is pinned explicitly rather than inherited from ruff's defaults,
+# which change between releases: BLE001 became a default rule in 0.16 and
+# instantly turned `ruff check` into 24 findings on unchanged code. Pinning
+# means a ruff upgrade cannot silently change what CI enforces.
+#
+# Everything selected here currently passes, so `ruff check` is expected to
+# exit 0. Keep it that way: a lint baseline with known failures trains people
+# to ignore lint output.
+
+target-version = "py312"
+
+[lint]
+select = [
+    "E4",   # imports
+    "E7",   # statement-level correctness
+    "E9",   # syntax / IO errors
+    "F",    # pyflakes: undefined names, unused imports
+    "I",    # import sorting
+    "UP",   # pyupgrade
+    "SIM",  # flake8-simplify
+    "B",    # flake8-bugbear
+    "C4",   # comprehensions
+    "A",    # builtin shadowing
+    "DTZ",  # naive datetime use
+    "N",    # pep8-naming
+]
+
+ignore = [
+    # This is a scraper against a third-party site that returns user-submitted
+    # content. Broad `except Exception` is a deliberate resilience choice in
+    # the scrape, cache and file paths: one malformed item must not abort a
+    # 1300-item run. Every such site logs the exception rather than swallowing
+    # it silently. Narrowing them individually is worthwhile but is a
+    # behavioural change, not a lint fix.
+    "BLE001",
+    # `from selenium.webdriver.support import expected_conditions as EC` is the
+    # universal Selenium convention; renaming it would make the code harder to
+    # read, not easier.
+    "N812",
+    # `_StopLoop` is a control-flow signal, not an error condition, so the
+    # "Error" suffix would misdescribe it.
+    "N818",
+]

@@ -1,22 +1,21 @@
 """
 Media discovery module for Mediux Scraper.
 
-This module handles the discovery of media IDs from various sources
-including Plex API and folder scanning.
+This module discovers media IDs from a Plex server. Plex is the only supported
+source: there is no folder scanning here.
 """
 
 import logging
-from typing import Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
 
 def get_media_ids(
     *,
-    plex_url: Optional[str] = None,
-    plex_token: Optional[str] = None,
-    plex_libraries: Optional[List[str]] = None,
-) -> Tuple[List[Tuple[str, str, str, str]], Dict[str, List[Tuple[str, str]]]]:
+    plex_url: str | None = None,
+    plex_token: str | None = None,
+    plex_libraries: list[str] | None = None,
+) -> tuple[list[tuple[str, str, str, str]], dict[str, list[tuple[str, str]]]]:
     """
     Discover media IDs from Plex libraries.
 
@@ -37,6 +36,10 @@ def get_media_ids(
 
     Raises:
         ValueError: If ``plex_url`` or ``plex_token`` are missing
+        Exception: Whatever the Plex client raises when a fully configured Plex
+            server cannot be reached or queried. The error is propagated rather
+            than converted into an empty result, which would be
+            indistinguishable from an empty library.
     """
     # First priority: Try Plex if all parameters are provided
     if plex_url and plex_token and plex_libraries and len(plex_libraries) > 0:
@@ -46,10 +49,14 @@ def get_media_ids(
             plex_client = PlexClient(plex_url, plex_token)
             return plex_client.get_media_ids_from_plex(plex_libraries)
         except Exception as e:
+            # Do not fall through to an empty result here. Plex is fully
+            # configured, so this is a real failure and the caller must see it
+            # instead of a misleading "no media items found" message.
             logger.error(f"Failed to get media IDs from Plex: {e}")
             logger.warning(
                 "Plex connection failed. Ensure Plex configuration is correct."
             )
+            raise
 
     # Second priority: Try to list available libraries if partial Plex config
     if plex_url and plex_token and (not plex_libraries or len(plex_libraries) == 0):

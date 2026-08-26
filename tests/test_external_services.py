@@ -2,8 +2,12 @@
 
 from unittest.mock import MagicMock
 
+import requests
+
 import modules.external_services as external_services_module
+from modules.base import HttpConstants
 from modules.external_services import PlexClient, SonarrClient
+from modules.intelligent_cache import CacheManager
 
 
 def test_check_series_status_passes_timeout(mocker):
@@ -26,7 +30,10 @@ def test_check_series_status_passes_timeout(mocker):
     client.check_series_status("Some Show")
 
     _, kwargs = mock_session.get.call_args
-    assert kwargs.get("timeout") is not None
+    # A real, finite, non-zero budget: `is not None` would also accept
+    # timeout=0, which requests treats as "fail immediately".
+    assert kwargs.get("timeout") == HttpConstants.REQUEST_TIMEOUT
+    assert HttpConstants.REQUEST_TIMEOUT > 0
 
 
 def test_check_series_status_does_not_interpolate_raw_name_into_url(mocker):
@@ -116,3 +123,89 @@ def test_get_media_ids_from_plex_one_bad_item_does_not_abort_library(mocker):
     media_ids, _ = client.get_media_ids_from_plex(["Movies"])
 
     assert ("603", "Good Movie", "tmdb_id", "movie") in media_ids
+
+
+def test_check_series_status_treats_cached_negative_result_as_a_hit(mocker):
+    """A cached "Sonarr does not know this series" is stored as (None, None),
+    which is falsy. Testing it with `if cached_result:` makes every negative
+    entry read as a cache miss, so Sonarr is re-queried for the same unknown
+    show on every run and the cache does nothing."""
+    cache_manager = CacheManager()
+    cache_manager.set_sonarr_status("Unknown Show", None, None, None)
+    mocker.patch.object(
+        external_services_module, "get_cache_manager", return_value=cache_manager
+    )
+
+    mock_session = MagicMock()
+    mocker.patch.object(
+        external_services_module, "get_global_session", return_value=mock_session
+    )
+
+    client = SonarrClient(api_key="key", endpoint="http://sonarr.local")
+    result = client.check_series_status("Unknown Show")
+
+    assert result == (None, None)
+    mock_session.get.assert_not_called()
+
+
+def test_check_series_status_does_not_cache_a_sonarr_outage_as_not_found(
+    mocker, caplog
+):
+    """A Sonarr 500 (or an unreachable Sonarr) must not be recorded as "this
+    series does not exist": that negative entry would suppress the show's TVDB
+    ID - and therefore its whole scrape - for the rest of the cached TTL."""
+    mock_session = MagicMock()
+    response = MagicMock()
+    response.raise_for_status.side_effect = requests.exceptions.HTTPError(
+        "500 Server Error"
+    )
+    mock_session.get.return_value = response
+    mocker.patch.object(
+        external_services_module, "get_global_session", return_value=mock_session
+    )
+
+    cache_manager = MagicMock()
+    cache_manager.get_sonarr_status.return_value = None
+    mocker.patch.object(
+        external_services_module, "get_cache_manager", return_value=cache_manager
+    )
+
+    client = SonarrClient(api_key="key", endpoint="http://sonarr.local")
+
+    with caplog.at_level("ERROR"):
+        result = client.check_series_status("Undone")
+
+    assert result == (None, None)
+    cache_manager.set_sonarr_status.assert_not_called()
+    assert any("Undone" in record.getMessage() for record in caplog.records)
+
+
+def test_plex_session_carries_the_shared_retry_adapter():
+    """plexapi mutates the session it is handed, so Plex gets its own Session.
+    Handing it a bare requests.Session dropped the retry/backoff adapter, and a
+    single transient 503 part-way through library.all() then propagated -
+    media_discovery re-raises it and the orchestrator turns that into
+    SystemExit(1), so one blip aborted an entire run."""
+    from modules.external_services import PlexClient
+
+    session = PlexClient("http://plex.local:32400", "token")._build_plex_session()
+
+    for scheme in ("http://", "https://"):
+        adapter = session.get_adapter(scheme + "plex.local")
+        retries = adapter.max_retries
+        assert retries.total == 3
+        assert retries.backoff_factor == 0.3
+        assert 503 in retries.status_forcelist
+        assert 429 in retries.status_forcelist
+
+
+def test_plex_session_does_not_share_the_global_session_object():
+    """The retry policy must be copied, not the session: plexapi sets its own
+    X-Plex-* headers on whatever session it is given, which would bleed into
+    every TMDB, Sonarr and Discord request if the global one were reused."""
+    from modules.external_services import PlexClient
+    from modules.http_client import get_global_session
+
+    session = PlexClient("http://plex.local:32400", "token")._build_plex_session()
+
+    assert session is not get_global_session()
