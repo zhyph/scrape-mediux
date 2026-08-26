@@ -3,19 +3,25 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-      args:
-        PUID: ${PUID:-1000}
-        PGID: ${PGID:-1000}
     container_name: scrape-mediux-dev
     environment:
       - TZ=${TZ}
       - LOG_LEVEL=info
       - PYTHONUNBUFFERED=1
+      # Source is mounted read-only, so do not try to write .pyc files next to it
+      - PYTHONDONTWRITEBYTECODE=1
+      # Handled at runtime by the container entrypoint, not at build time
       - PUID=${PUID:-1000}
       - PGID=${PGID:-1000}
     volumes:
-      - ./:/app
-      - ./:/config
+      # Only the source is mounted, not the whole repository. Mounting ./ would
+      # also expose the authenticated Chrome profile in ./profile and the real
+      # credentials in ./config.json to every path inside the container.
+      - ./main.py:/app/main.py:ro
+      - ./modules:/app/modules:ro
+      # Create ./config.json from config.example.json before the first run,
+      # otherwise Docker will create a directory here instead of a file.
+      - ./config.json:/config/config.json:ro
       - ./out:/app/out
       - ./profile:/profile
       - ./output:/out

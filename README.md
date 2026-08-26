@@ -16,7 +16,11 @@ Automates scraping of movie and TV show poster metadata from [Mediux](https://me
 
 ## Requirements
 
-- **Docker** (recommended), or **Python >= 3.9** for local installs
+- **Docker** (recommended), or **Python 3.12** for local installs
+
+CI builds and tests on Python 3.12, which is also the version inside the Docker
+image (`python:3.12-alpine`). That is the only version the test suite is run
+against. Nearby versions are likely to work but are not verified.
 
 ---
 
@@ -34,6 +38,8 @@ services:
     environment:
       - TZ=Etc/UTC         # your timezone
       - LOG_LEVEL=info     # debug | info | warning | error
+      - PUID=1000          # OPTIONAL - run as this uid instead of root
+      - PGID=1000          # OPTIONAL - run as this gid instead of root
     volumes:
       - /path/to/config:/config          # REQUIRED — config.json lives here
       - /path/to/config/cache:/app/out   # RECOMMENDED — persists cache between runs
@@ -63,6 +69,27 @@ services:
    docker exec -it scrape-mediux python main.py --cron ''
    ```
 
+### Running as a non-root user
+
+By default the container runs as `root`, which means files it writes into your
+mounted `/out`, `/app/out` and `/profile` directories are owned by root on the
+host.
+
+Set `PUID` and `PGID` to run as a specific user instead. On startup the
+entrypoint creates (or reuses) that uid/gid, chowns `/app`, `/config`,
+`/profile` and `/out` to match, and then drops privileges. Use your own ids:
+
+```bash
+id -u   # PUID
+id -g   # PGID
+```
+
+If neither variable is set, behaviour is unchanged and the container runs as
+root. Non-numeric values are ignored with a warning and also fall back to root.
+
+> **Note:** the chown is recursive. The first start after adding `PUID`/`PGID`
+> can take a while if `/out` holds a large Kometa metadata tree.
+
 ---
 
 ## Local Installation
@@ -80,6 +107,12 @@ pip install -r requirements.txt
 
 ```bash
 python main.py --config_path /path/to/config
+```
+
+To scrape one title without touching Plex at all:
+
+```bash
+python main.py --mediux_url "https://mediux.pro/movies/12345"
 ```
 
 All CLI arguments are optional and override their `config.json` equivalents. `--config_path` defaults to `/config`.
@@ -165,7 +198,7 @@ Edit `config.json` with your credentials and preferences. Full schema with all d
 | Field | Default | Description |
 |---|---|---|
 | `headless` | `true` | Run Chrome headlessly. Set `false` to watch/debug — don't minimize the window |
-| `profile_path` | — | Chrome profile directory. Persists your Mediux session to avoid re-logging in |
+| `profile_path` | — (`/profile` in Docker) | Chrome profile directory. Persists your Mediux session to avoid re-logging in. Leave blank on a local install and Chrome uses a throwaway profile |
 | `chromedriver_path` | — | Path to ChromeDriver. Omit to auto-manage via `webdriver-manager` |
 
 ### Output
@@ -181,7 +214,7 @@ Edit `config.json` with your credentials and preferences. Full schema with all d
 | Field | Default | Description |
 |---|---|---|
 | `cron` | — | Cron expression for recurring runs, e.g. `"0 2 * * *"` |
-| `TZ` | — | Timezone for cron and log timestamps. Also accepted as env var |
+| `TZ` | — | Timezone for cron and log timestamps. Also settable with `--tz` or the `TZ` environment variable |
 | `process_all` | `false` | Re-process every item, ignoring cache |
 | `retry_on_yaml_failure` | `false` | Reload page and retry if YAML extraction fails |
 | `preferred_users` | `[]` | Mediux usernames to prefer (case-sensitive, checked in order) |
@@ -195,7 +228,8 @@ Edit `config.json` with your credentials and preferences. Full schema with all d
 |---|---|---|
 | `disable_cache` | `false` | Disable cache entirely (fresh start every run) |
 | `clear_cache` | `false` | Delete cache files before running |
-| `cache_dir` | `./out` | Where cache files are stored |
+| `out_dir` | `./out` | Base working directory: the Kometa YAML, `ppsh-bulk.txt` and the cache all live under it. Distinct from `output_dir`, which is the separate destination the finished files are copied to |
+| `cache_dir` | value of `out_dir` | Where cache files are stored |
 | `max_cache_size` | `1000` | Max entries per cache namespace |
 | `default_cache_ttl` | `3600` | Entry TTL in seconds (1 hour) |
 | `max_cache_memory_mb` | `50.0` | Memory ceiling before cache cleanup triggers |
@@ -248,6 +282,7 @@ All arguments override their `config.json` counterparts. Only `--config_path` is
 | `--plex_url` | Plex server URL |
 | `--plex_token` | Plex auth token |
 | `--plex_libraries` | Library names to scan |
+| `--mediux_url` | Scrape a single Mediux URL directly, e.g. `https://mediux.pro/movies/12345`. Bypasses Plex discovery entirely, and makes the Plex settings optional |
 | `--api_key` | TMDB Read Access Token (fallback only) |
 | `--username` | Mediux username |
 | `--password` | Mediux password |
@@ -257,6 +292,7 @@ All arguments override their `config.json` counterparts. Only `--config_path` is
 | `--sonarr_endpoint` | Sonarr base URL |
 | `--headless` | Headless Chrome mode |
 | `--cron` | Cron schedule expression |
+| `--tz` | Timezone for cron and log timestamps, e.g. `Europe/Lisbon`. Also settable via the `TZ` environment variable or the `TZ` key in `config.json` |
 | `--output_dir` | Output directory |
 | `--process_all` | Re-process all items |
 | `--chromedriver_path` | ChromeDriver path |
@@ -269,14 +305,75 @@ All arguments override their `config.json` counterparts. Only `--config_path` is
 | `--remove_paths` | YAML field patterns to remove |
 | `--disable_cache` | Disable cache |
 | `--clear_cache` | Clear cache before run |
-| `--cache_dir` | Cache directory (default: `./out`) |
+| `--out_dir` | Base working directory for generated files (default: `./out`) |
+| `--cache_dir` | Cache directory (defaults to `--out_dir`) |
 | `--max_cache_size` | Max cache entries per namespace (default: `1000`) |
 | `--default_cache_ttl` | Cache TTL in seconds (default: `3600`) |
 | `--max_cache_memory_mb` | Memory limit for cache in MB (default: `50.0`) |
 | `--memory_check_interval` | Memory check frequency in ops (default: `100`) |
+| `--namespace_configs` | JSON string of per-namespace cache overrides, e.g. `'{"tmdb_api": {"max_size": 5000}}'` (advanced) |
 | `--disable_ssl_verification` | Skip SSL certificate checks |
 
 </details>
+
+---
+
+## Development
+
+```bash
+git clone https://github.com/zhyph/scrape-mediux.git
+cd scrape-mediux
+
+python -m venv venv
+source venv/bin/activate   # Windows: venv\Scripts\activate
+pip install -r requirements-dev.txt
+```
+
+`requirements-dev.txt` pulls in `requirements.txt` plus `pytest`, `pytest-mock`
+and `ruff`.
+
+**Tests** live in `tests/` and are configured by `pytest.ini`:
+
+```bash
+pytest                              # whole suite
+pytest tests/test_config.py         # one file
+pytest tests/test_config.py::test_name -v
+```
+
+**Linting** uses ruff. There is no ruff configuration file in the repository, so
+the rule set is pinned on the command line. This is the exact check CI gates on:
+
+```bash
+ruff check --select E4,E7,E9,F .
+```
+
+After editing Python, autofix and format the files you touched:
+
+```bash
+ruff check --fix modules/<file>.py
+ruff format modules/<file>.py
+```
+
+**Docker** builds locally with:
+
+```bash
+docker build -t scrape-mediux .
+docker compose -f docker-compose.dev.yml up --build   # dev stack, mounts local source
+```
+
+The dev compose file mounts only `main.py`, `modules/`, and `config.json` into
+the container. Create `config.json` from `config.example.json` before the first
+run, otherwise Docker will create a directory in its place.
+
+### Contributing
+
+1. Branch off `develop`.
+2. Keep the two requirements files in sync. `requirements-docker.txt` must
+   mirror `requirements.txt` except for `webdriver-manager`, which the image
+   deliberately omits because it ships system Chromium and ChromeDriver.
+3. Make sure `pytest` and the ruff check above both pass. CI runs them on
+   Python 3.12 and will not build or publish the image if either fails.
+4. Open a pull request. Pull requests build the image without publishing it.
 
 ---
 

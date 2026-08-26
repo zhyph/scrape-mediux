@@ -1,5 +1,13 @@
-# Docker-specific requirements — excludes webdriver-manager since the Docker
-# image uses the pre-installed system Chromium/ChromeDriver instead.
+# Docker-specific requirements.
+#
+# This file MUST mirror requirements.txt exactly, with one deliberate omission:
+# webdriver-manager. The Docker image ships Chromium and ChromeDriver as system
+# packages (CHROMEDRIVER_PATH=/usr/bin/chromedriver), so webdriver-manager would
+# only add a startup network call to download a driver that is already present.
+#
+# Every other pin below is duplicated from requirements.txt. When you bump a
+# version there, bump it here in the same commit or the image will silently
+# drift from what the test suite runs against.
 requests==2.33.0
 selenium==4.41.0
 ruamel.yaml==0.19.1
@@ -8,3 +16,16 @@ tqdm==4.67.3
 plexapi==4.18.1
 colorama==0.4.6
 psutil==7.2.2
+
+# Security floors for transitive dependencies.
+#
+# urllib3 and idna arrive via requests/selenium, which only set loose bounds
+# (urllib3<3, idna<4), so a build would otherwise resolve to whatever is
+# current - including known-vulnerable versions. These floors pin the fixed
+# releases without over-constraining:
+#   urllib3 < 2.7.0 -> GHSA-qccp-gfcp-xxvc (8.2), GHSA-mf9v-mfxr-j63j (8.9)
+#   idna    < 3.15  -> GHSA-65pc-fj4g-8rjx (6.9)
+# Raise these floors, do not convert them to == pins: requests and selenium
+# need room to resolve compatible versions.
+urllib3>=2.7.0
+idna>=3.15

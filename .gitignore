@@ -1,4 +1,4 @@
-out/**/*
+out/
 config.json
 *venv
 profile

@@ -6,6 +6,7 @@
 # Ignore Docker related files
 Dockerfile
 docker-compose.yml
+docker-compose.dev.yml
 .dockerignore
 
 # Ignore IDE and editor specific files
@@ -16,21 +17,32 @@ __pycache__/
 *.pyc
 *venv
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
 
 # Ignore local configuration and secrets
 config.json
 
 # Ignore generated output, logs, and profiles
 out/
+output/
 profile/
 *.log
 
 # Ignore documentation and CI/CD files
 README.md
+docs/
 .github/
+
+# Ignore tests and their configuration
+tests/
+conftest.py
+pytest.ini
+requirements-dev.txt
+
+# Ignore dead code kept around locally
+main.py.backup
 
 # Additional exclusions
 .env
-*.log
-tests/
 htmlcov/
