@@ -292,6 +292,11 @@ class FileWriter(CachedService):
                 # Merge the parsed YAML content directly into metadata
                 # instead of nesting it under the key
                 file_data["metadata"].update(parsed_item_yaml)
+                # update() keeps the old key comments, which name the old set.
+                new_comments = getattr(parsed_item_yaml, "ca", None)
+                old_comments = getattr(file_data["metadata"], "ca", None)
+                if new_comments and old_comments:
+                    old_comments.items.update(new_comments.items)
             item_urls = extractor.extract_set_urls(yaml_data=item_yaml_data)
             existing_urls_set.update(item_urls)
             total_urls += len(item_urls)

@@ -426,6 +426,11 @@ def test_a_failing_notification_does_not_mask_the_error(world, mocker):
         world.run()
 
 
+def _entry(world, key: int) -> str:
+    text = (world.root / "kometa" / "movies_data.yml").read_text()
+    return text.split(f"  {key}:", 1)[1].split("\n  1", 1)[0]
+
+
 @pytest.mark.parametrize("keep", [False, True])
 def test_keep_current_set_decides_whether_an_entry_follows_popularity(world, keep):
     world.run()
@@ -442,7 +447,10 @@ def test_keep_current_set_decides_whether_an_entry_follows_popularity(world, kee
 
     world.run(process_all=True, keep_current_set=keep)
 
+    winner = "33055" if keep else "999"
     assert ("newer-image" in world.metadata("movies")[12244]["url_poster"]) != keep
+    # The comment must name the set the images now come from.
+    assert f"/sets/{winner}" in _entry(world, 12244)
 
 
 @pytest.mark.parametrize("keep", [False, True])
