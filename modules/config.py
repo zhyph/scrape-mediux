@@ -31,12 +31,6 @@ LOG_FILENAME = "scrape-mediux.log"
 LOG_MAX_BYTES = 5 * 1024 * 1024
 LOG_BACKUP_COUNT = 3
 
-# Long-standing default profile directory. It only exists inside the
-# container, but it has always been the fallback, and the profile holds the
-# user's logged-in Mediux session - so an existing install that never set
-# profile_path must keep resolving to it.
-PROFILE_PATH_DEFAULT = "/profile"
-
 # Custom log levels. These are registered at import time (rather than at the
 # end of setup_logging) so that any record created before logging is configured
 # still resolves to the right level name, and so ColoredFormatter's "USER" and
@@ -339,7 +333,6 @@ class ConfigManager:
         is_list: bool = False,
         is_json: bool = False,
         alt_config_keys: Iterable[str] = (),
-        empty_string_is_value: bool = False,
     ) -> Any:
         """
         Resolve configuration value from multiple sources in priority order:
@@ -413,16 +406,8 @@ class ConfigManager:
                 if file_val is not None:
                     break
 
-        # An empty string in config.json is normally a placeholder, not a
-        # value. The exception is a key whose default is itself a path that
-        # only exists in some deployments: there, "" has always meant "do not
-        # use one", and promoting it to the default would change behaviour for
-        # every install that copied config.example.json.
-        if (
-            isinstance(file_val, str)
-            and not file_val.strip()
-            and not empty_string_is_value
-        ):
+        # An empty string in config.json is a placeholder, not a value.
+        if isinstance(file_val, str) and not file_val.strip():
             file_val = None
 
         if file_val is not None:
@@ -532,7 +517,6 @@ class ConfigManager:
         root_logger.addHandler(file_handler)
 
         # Suppress verbose logs from libraries
-        logging.getLogger("selenium").setLevel(logging.INFO)
         logging.getLogger("urllib3").setLevel(logging.INFO)
 
         # The USER (25) and DETAIL (15) levels, and the logger.user() /
@@ -563,14 +547,8 @@ class ConfigManager:
             default=os.environ.get("CONFIG_PATH", "/config"),
         )
 
-        # API and authentication
+        # API access
         parser.add_argument("--api_key", type=str, help="TMDB API key")
-        parser.add_argument("--username", type=str, help="Mediux username")
-        parser.add_argument("--password", type=str, help="Mediux password")
-        parser.add_argument("--nickname", type=str, help="Mediux nickname")
-        parser.add_argument(
-            "--profile_path", type=str, help="Path to Chrome user profile"
-        )
 
         # External services
         parser.add_argument("--sonarr_api_key", type=str, help="Sonarr API key")
@@ -618,21 +596,10 @@ class ConfigManager:
         )
 
         parser.add_argument(
-            "--headless",
-            action=argparse.BooleanOptionalAction,
-            help="Run Selenium in headless mode",
-        )
-        parser.add_argument(
             "--process_all",
             action=argparse.BooleanOptionalAction,
             help="Process all items regardless of existing data",
         )
-        parser.add_argument(
-            "--retry_on_yaml_failure",
-            action=argparse.BooleanOptionalAction,
-            help="Retry scraping if YAML extraction fails initially",
-        )
-
         parser.add_argument(
             "--reset_removed_posters",
             action=argparse.BooleanOptionalAction,
@@ -653,9 +620,6 @@ class ConfigManager:
 
         # Technical options
         parser.add_argument(
-            "--chromedriver_path", type=str, help="Path to the ChromeDriver executable"
-        )
-        parser.add_argument(
             "--output_dir", type=str, help="Directory to copy the output files to"
         )
         parser.add_argument(
@@ -672,11 +636,6 @@ class ConfigManager:
             "--copy_only",
             action=argparse.BooleanOptionalAction,
             help="Only copy files to the output_dir and exit",
-        )
-        parser.add_argument(
-            "--disable_season_fix",
-            action=argparse.BooleanOptionalAction,
-            help="Disable automatic fix for malformed seasons YAML structure",
         )
 
         # Data processing
@@ -813,40 +772,6 @@ class ConfigManager:
                 config_key="api_key",
                 file_config=file_config,
             ),
-            "username": self._resolve_config_value(
-                arg_val=args.username,
-                env_var_name="USERNAME",
-                config_key="username",
-                file_config=file_config,
-            ),
-            "password": self._resolve_config_value(
-                arg_val=args.password,
-                env_var_name="PASSWORD",
-                config_key="password",
-                file_config=file_config,
-            ),
-            "nickname": self._resolve_config_value(
-                arg_val=args.nickname,
-                env_var_name="NICKNAME",
-                config_key="nickname",
-                file_config=file_config,
-            ),
-            "profile_path": self._resolve_config_value(
-                arg_val=args.profile_path,
-                env_var_name="PROFILE_PATH",
-                config_key="profile_path",
-                file_config=file_config,
-                # Both historical behaviours must be preserved exactly, because
-                # the profile directory holds the user's logged-in Mediux
-                # session and losing it forces a fresh login on every run:
-                #   - key absent  -> "/profile" (the long-standing default)
-                #   - key present but ""  -> "" (falsy, so no --user-data-dir),
-                #     which is what config.example.json ships. Letting "" fall
-                #     through to the default would point an unprivileged local
-                #     install at /profile, which it cannot create.
-                default_val=PROFILE_PATH_DEFAULT,
-                empty_string_is_value=True,
-            ),
             "sonarr_api_key": self._resolve_config_value(
                 arg_val=args.sonarr_api_key,
                 env_var_name="SONARR_API_KEY",
@@ -891,26 +816,10 @@ class ConfigManager:
                 config_key="mediux_url",
                 file_config=file_config,
             ),
-            "headless": self._resolve_config_value(
-                arg_val=args.headless,
-                env_var_name="HEADLESS",
-                config_key="headless",
-                file_config=file_config,
-                default_val=True,
-                is_bool=True,
-            ),
             "process_all": self._resolve_config_value(
                 arg_val=args.process_all,
                 env_var_name="PROCESS_ALL",
                 config_key="process_all",
-                file_config=file_config,
-                default_val=False,
-                is_bool=True,
-            ),
-            "retry_on_yaml_failure": self._resolve_config_value(
-                arg_val=args.retry_on_yaml_failure,
-                env_var_name="RETRY_ON_YAML_FAILURE",
-                config_key="retry_on_yaml_failure",
                 file_config=file_config,
                 default_val=False,
                 is_bool=True,
@@ -939,12 +848,6 @@ class ConfigManager:
                 is_list=True,
                 default_val=[],
             ),
-            "chromedriver_path": self._resolve_config_value(
-                arg_val=args.chromedriver_path,
-                env_var_name="CHROMEDRIVER_PATH",
-                config_key="chromedriver_path",
-                file_config=file_config,
-            ),
             "output_dir": self._resolve_config_value(
                 arg_val=args.output_dir,
                 env_var_name="OUTPUT_DIR",
@@ -961,14 +864,6 @@ class ConfigManager:
                 arg_val=args.copy_only,
                 env_var_name="COPY_ONLY",
                 config_key="copy_only",
-                file_config=file_config,
-                default_val=False,
-                is_bool=True,
-            ),
-            "disable_season_fix": self._resolve_config_value(
-                arg_val=args.disable_season_fix,
-                env_var_name="DISABLE_SEASON_FIX",
-                config_key="disable_season_fix",
                 file_config=file_config,
                 default_val=False,
                 is_bool=True,
@@ -1092,9 +987,6 @@ class ConfigValidator:
         """
         always_required = {
             "api_key": "TMDB API key",
-            "username": "Mediux username",
-            "password": "Mediux password",
-            "nickname": "Mediux nickname (visible username on site)",
         }
 
         plex_required = {

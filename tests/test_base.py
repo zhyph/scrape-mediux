@@ -13,7 +13,6 @@ from modules.base import (
     FileSystemConstants,
     HttpConstants,
     ScraperContext,
-    WebAutomationConstants,
     YAMLService,
     _exit_with_error,
     safe_library_name,
@@ -113,8 +112,6 @@ class TestScraperContext:
         ctx = ScraperContext()
         assert ctx.new_data == {}
         assert ctx.updated_titles_list == []
-        assert ctx.fixed_titles_list == []
-        assert ctx.unverified_key_titles_list == []
 
     def test_new_data_autovivifies_per_folder(self):
         ctx = ScraperContext()
@@ -126,8 +123,6 @@ class TestScraperContext:
         ctx = ScraperContext()
         ctx.new_data["Movies"]["348"] = "yaml"
         ctx.updated_titles_list.append(("Alien", "TMDB: 348", "348", "movie"))
-        ctx.fixed_titles_list.append(("Show", "TVDB: 1", "1", "tv"))
-        ctx.unverified_key_titles_list.append(("Show", "1"))
         ctx.cache["k"] = "v"
         ctx.folder_bulk_data["Movies"] = {}
 
@@ -135,8 +130,6 @@ class TestScraperContext:
 
         assert ctx.new_data == {}
         assert ctx.updated_titles_list == []
-        assert ctx.fixed_titles_list == []
-        assert ctx.unverified_key_titles_list == []
         assert ctx.cache == {}
         assert ctx.folder_bulk_data == {}
 
@@ -168,11 +161,7 @@ class TestYAMLService:
 
 
 class TestConstants:
-    def test_http_timeouts_are_separate_from_selenium_waits(self):
-        """Reusing the 5s element-wait as an HTTP timeout was the original bug."""
-        assert HttpConstants.REQUEST_TIMEOUT > (
-            WebAutomationConstants.ELEMENT_WAIT_TIMEOUT_STANDARD
-        )
+    def test_library_scans_get_at_least_the_ordinary_timeout(self):
         assert HttpConstants.LIBRARY_SCAN_TIMEOUT >= HttpConstants.REQUEST_TIMEOUT
 
     def test_working_paths_are_consistent_with_each_other(self):

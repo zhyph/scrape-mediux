@@ -72,7 +72,9 @@ class DiscordNotifier:
             self.logger.debug("Discord notification sent successfully.")
             return (True, None)
         except requests.exceptions.HTTPError as e:
-            if hasattr(e, "response") and e.response and e.response.status_code == 429:
+            # "is not None": a Response is falsy for any 4xx/5xx status.
+            status = e.response.status_code if e.response is not None else None
+            if status == 429:
                 # Rate limit exceeded
                 retry_after = e.response.headers.get(
                     "Retry-After", str(_DISCORD_RATE_LIMIT_DEFAULT_WAIT_SECONDS)
@@ -87,10 +89,13 @@ class DiscordNotifier:
                 )
                 return (False, wait_time)
             else:
-                self.logger.error(f"HTTP error sending Discord notification: {e}")
+                # The exception text contains the webhook URL, which is a secret.
+                self.logger.error(f"HTTP error {status} sending Discord notification")
                 return (True, None)  # Return True to avoid stopping the whole process
         except requests.exceptions.RequestException as e:
-            self.logger.error(f"Failed to send Discord notification: {e}")
+            self.logger.error(
+                f"Failed to send Discord notification: {type(e).__name__}"
+            )
             return (True, None)  # Return True to avoid stopping the whole process
 
     @staticmethod

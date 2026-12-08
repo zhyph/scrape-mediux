@@ -224,6 +224,9 @@ class FileWriter(CachedService):
 
         Returns:
             Tuple of (file_name, total_urls_added)
+
+        Raises:
+            RuntimeError: If the merged data cannot be serialized.
         """
         name_to_process = _folder_display_name(folder_name)
         safe_folder = safe_library_name(name_to_process)
@@ -315,13 +318,12 @@ class FileWriter(CachedService):
                 )
 
         yaml_string = self.yaml_service.dump_to_string(file_data)
-        if yaml_string:
-            _atomic_write_text(file_name, yaml_string)
-        else:
-            self.logger.error(
+        if not yaml_string:
+            raise RuntimeError(
                 f"Refusing to write '{file_name}': the merged data could not be "
                 "serialized to YAML. The existing file is left untouched."
             )
+        _atomic_write_text(file_name, yaml_string)
 
         return file_name, total_urls
 
@@ -446,13 +448,19 @@ class FileWriter(CachedService):
 
         updated_files_list = []
         total_urls_written = 0
+        refused: list[str] = []
 
         for folder_name, data_for_folder in new_data.items():
-            file_name_str, urls_in_file = self._update_data_file(
-                folder_name=folder_name,
-                data_to_write=data_for_folder,
-                existing_urls_set=existing_urls,
-            )
+            try:
+                file_name_str, urls_in_file = self._update_data_file(
+                    folder_name=folder_name,
+                    data_to_write=data_for_folder,
+                    existing_urls_set=existing_urls,
+                )
+            except RuntimeError as e:
+                self.logger.error(str(e))
+                refused.append(str(e))
+                continue
             updated_files_list.append(file_name_str)
             total_urls_written += urls_in_file
 
@@ -476,3 +484,8 @@ class FileWriter(CachedService):
         self.logger.info("Data writing completed.")
 
         self._copy_to_output_dir(output_dir_global)
+
+        # Raised last so one bad file does not cost the others, but the run
+        # still fails and the sync state is not advanced.
+        if refused:
+            raise RuntimeError(" ".join(refused))

@@ -174,23 +174,14 @@ def main():
     try:
         run_args = {
             "api_key": app_settings["api_key"],
-            "username": app_settings["username"],
-            "password": app_settings["password"],
-            "profile_path": app_settings["profile_path"],
-            "nickname": app_settings["nickname"],
             "sonarr_api_key": app_settings["sonarr_api_key"],
             "sonarr_endpoint": app_settings["sonarr_endpoint"],
-            "config_path": app_settings["config_path"],
             "output_dir_global": app_settings["output_dir"],
             "discord_webhook_url_global": app_settings.get("discord_webhook_url"),
-            "headless": app_settings["headless"],
             "process_all": app_settings["process_all"],
-            "chromedriver_path": app_settings["chromedriver_path"],
             "reset_removed_posters": app_settings["reset_removed_posters"],
-            "retry_on_yaml_failure": app_settings["retry_on_yaml_failure"],
             "preferred_users": app_settings["preferred_users"],
             "excluded_users": app_settings["excluded_users"],
-            "disable_season_fix": app_settings["disable_season_fix"],
             "remove_paths": app_settings["remove_paths"],
             "plex_url": app_settings.get("plex_url"),
             "plex_token": app_settings.get("plex_token"),
@@ -212,12 +203,10 @@ def main():
                 args_dict=run_args,
             )
         else:
-            # A one-shot run had no signal handling at all, so SIGTERM killed
-            # the process outright: run()'s finally never executed, nothing
-            # was written to out/kometa, and chromedriver was left orphaned
-            # holding the profile's SingletonLock, which then broke the next
-            # launch. Observed live on 2026-08-25. Reuse the scheduler's
-            # handlers so a signal unwinds through the normal cleanup path.
+            # Without handlers SIGTERM kills the process outright: run()'s
+            # finally never executes and nothing is written to out/kometa.
+            # Reuse the scheduler's handlers so a signal unwinds through the
+            # normal cleanup path.
             from modules.scheduler import (
                 _install_shutdown_handlers,
                 _restore_shutdown_handlers,

@@ -386,11 +386,8 @@ class TMDBClient:
         """
         Resolve a TV show's TVDB ID from TMDB, independently of Sonarr.
 
-        Mediux keys TV poster sets by TVDB ID, so without one there is nothing
-        to verify a scraped set against and the "wrong title's poster set"
-        check has to be skipped. Sonarr is the usual source, but it is
-        optional, so this provides a second one and keeps the check armed for
-        installs that do not run Sonarr.
+        Kometa keys TV metadata by TVDB ID. Sonarr is the usual source, but it
+        is optional, so this provides a second one.
 
         Args:
             tmdb_id: TMDB ID of the TV show.

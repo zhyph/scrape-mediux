@@ -112,7 +112,7 @@ def schedule_run(*, cron_expression: str, args_dict: dict) -> None:
             variable or the system default.
         args_dict: Keyword arguments forwarded verbatim to
             :func:`modules.orchestrator.run`. Must include at minimum
-            ``api_key``, ``username``, ``password``, and ``nickname``.
+            ``api_key``, ``sonarr_api_key``, and ``sonarr_endpoint``.
 
     Raises:
         croniter.CroniterBadCronError: If ``cron_expression`` is invalid.

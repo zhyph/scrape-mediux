@@ -15,20 +15,14 @@ RUN apk add --no-cache \
 RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
-COPY requirements-docker.txt .
-RUN pip install --no-cache-dir -r requirements-docker.txt
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
 
 FROM python:3.12-alpine
 
 WORKDIR /app
 
-RUN apk add --no-cache \
-  chromium \
-  chromium-chromedriver \
-  udev \
-  ttf-freefont \
-  su-exec && \
-  rm -rf /var/cache/apk/*
+RUN apk add --no-cache su-exec
 
 COPY --from=builder /opt/venv /opt/venv
 
@@ -39,15 +33,6 @@ COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
 ENV PATH="/opt/venv/bin:$PATH"
-ENV CHROMEDRIVER_PATH="/usr/bin/chromedriver"
-# The Chrome profile lives at /profile in the image (docker-compose bind-mounts
-# a host directory there). This is set here rather than as a default in
-# modules/config.py so a local install is not pushed towards a path at the
-# filesystem root that it cannot create.
-# NOTE: PROFILE_PATH is deliberately NOT set here. The environment ranks above
-# config.json in resolution, so setting it would override a user who points
-# profile_path at their own bind mount. modules/config.py already defaults to
-# /profile when the key is absent, which is the behaviour this image wants.
 
 # The entrypoint drops privileges to PUID:PGID when those are set, and runs the
 # command as root (the historical behaviour) when they are not.

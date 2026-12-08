@@ -15,15 +15,14 @@ services:
       - PGID=${PGID:-1000}
     volumes:
       # Only the source is mounted, not the whole repository. Mounting ./ would
-      # also expose the authenticated Chrome profile in ./profile and the real
-      # credentials in ./config.json to every path inside the container.
+      # also expose the real credentials in ./config.json to every path inside
+      # the container.
       - ./main.py:/app/main.py:ro
       - ./modules:/app/modules:ro
       # Create ./config.json from config.example.json before the first run,
       # otherwise Docker will create a directory here instead of a file.
       - ./config.json:/config/config.json:ro
       - ./out:/app/out
-      - ./profile:/profile
       - ./output:/out
     stdin_open: true # Keep stdin open for interactive debugging
     tty: true # Allocate pseudo-TTY

@@ -12,7 +12,7 @@ APP_GROUP="mediux"
 
 # Paths the application needs to write to. Only those that actually exist are
 # touched, so unmounted optional volumes are skipped.
-WRITABLE_PATHS="/app /config /profile /out"
+WRITABLE_PATHS="/app /config /out"
 
 run_as_root() {
 	exec "$@"
@@ -51,8 +51,8 @@ if [ -z "$user_name" ]; then
 	user_name="$APP_USER"
 fi
 
-# Chromium writes crash dumps and scratch files under HOME. Leaving it as
-# /root would make those writes fail once privileges are dropped.
+# Leaving HOME as /root would make any write there fail once privileges are
+# dropped.
 user_home="$(awk -F: -v uid="$puid" '$3 == uid { print $6; exit }' /etc/passwd)"
 if [ -n "$user_home" ]; then
 	HOME="$user_home"

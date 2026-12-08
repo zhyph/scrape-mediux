@@ -265,3 +265,24 @@ def test_differing_content_for_the_same_key_still_warns(tmp_path, mocker):
         c for c in warn.call_args_list if "Overwriting metadata key" in str(c)
     ]
     assert collisions, "a real content collision must still warn"
+
+
+def test_a_refused_file_does_not_stop_the_others(tmp_path, monkeypatch, mocker):
+    monkeypatch.setattr(FileSystemConstants, "KOMETA_DIR", str(tmp_path / "kometa"))
+    monkeypatch.setattr(
+        FileSystemConstants, "BULK_FILE_PATH", str(tmp_path / "ppsh-bulk.txt")
+    )
+    dump = YAMLService.dump_to_string
+    mocker.patch.object(
+        YAMLService,
+        "dump_to_string",
+        lambda self, data: None if 1 in data["metadata"] else dump(self, data),
+    )
+
+    with pytest.raises(RuntimeError, match="first_data.yml"):
+        FileWriter().write_data_to_files(
+            {"First": {"1": "1:\n  a: b\n"}, "Second": {"2": "2:\n  a: b\n"}}, None
+        )
+
+    assert (tmp_path / "kometa" / "second_data.yml").exists()
+    assert (tmp_path / "ppsh-bulk.txt").exists()

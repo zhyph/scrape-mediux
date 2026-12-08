@@ -172,8 +172,8 @@ class IntelligentCache:
     def estimate_memory_mb(self) -> float:
         """Estimate how much memory this cache's own contents occupy.
 
-        Whole-process RSS is useless as a proxy here: a Selenium-driven process
-        is hundreds of MB before a single entry is cached, so comparing it with
+        Whole-process RSS is useless as a proxy here: the process is far larger
+        than the cache before a single entry is cached, so comparing it with
         max_memory_mb evicted the cache for reasons unrelated to the cache. The
         estimate instead measures the serialized size of a sample of entries
         and scales it by the entry count, which is what max_cache_memory_mb is

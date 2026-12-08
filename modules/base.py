@@ -46,7 +46,8 @@ def _exit_with_error(
 ) -> NoReturn:
     """Log an error and exit.
 
-    This function never returns: it always raises SystemExit.
+    This function never returns: it always raises SystemExit, with the message
+    attached as ``reason`` so the run's failure notification can quote it.
 
     Args:
         message: Error message to display. Blank or whitespace-only messages
@@ -62,7 +63,9 @@ def _exit_with_error(
         log.error(text)
     else:
         print(text, file=sys.stderr)
-    sys.exit(code)
+    error = SystemExit(code)
+    error.reason = text
+    raise error
 
 
 if TYPE_CHECKING:
@@ -106,10 +109,8 @@ class ScraperContext:
         self.cache = {}  # TMDB cache for API responses
         self.folder_bulk_data = {}  # Bulk data loaded from YAML files
         self.updated_titles_list = []  # List of titles that were updated
-        self.fixed_titles_list = []  # List of titles that were fixed
-        # (media_name, tmdb_id) for TV shows whose scraped top-level key could
-        # not be verified because no TVDB ID was available.
-        self.unverified_key_titles_list = []
+        self.mediux = None  # MediuxClient for this run
+        self.state = None  # SyncState for this run
 
     def clear_new_data(self) -> None:
         """Clear all new data."""
@@ -129,8 +130,6 @@ class ScraperContext:
         self.clear_cache()
         self.clear_folder_bulk_data()
         self.updated_titles_list.clear()
-        self.fixed_titles_list.clear()
-        self.unverified_key_titles_list.clear()
 
 
 class YAMLService:
@@ -188,33 +187,8 @@ class YAMLService:
             return None
 
 
-class WebAutomationConstants:
-    """Centralized constants for web automation operations.
-
-    This class consolidates all magic numbers and constants used in web scraping
-    operations, making them centralized and easily configurable.
-    """
-
-    # Timeout constants (in seconds)
-    PAGE_LOAD_TIMEOUT = 300
-    SCRIPT_TIMEOUT = 60
-    IMPLICIT_WAIT_TIMEOUT = 5
-    ELEMENT_WAIT_TIMEOUT_SHORT = 1
-    ELEMENT_WAIT_TIMEOUT_STANDARD = 5
-    PROCESS_WAIT_TIMEOUT = 30
-
-    YAML_LOAD_TIMEOUT = 5
-
-    # Sleep delays (in seconds)
-    BRIEF_DELAY = 0.5
-
-
 class HttpConstants:
     """Timeouts for outbound HTTP requests (in seconds).
-
-    These are deliberately separate from WebAutomationConstants, whose
-    ELEMENT_WAIT_TIMEOUT_* values are Selenium element-wait budgets and are
-    far too aggressive for network calls to TMDB, Sonarr, or Plex.
 
     Use REQUEST_TIMEOUT for ordinary API calls, and LIBRARY_SCAN_TIMEOUT for
     responses that grow with library size, such as Plex library enumeration.
@@ -245,7 +219,7 @@ class MediuxConfig:
     Centralizes all Mediux-specific URLs, API endpoints, and configuration values.
     """
 
-    BASE_URL = "https://mediux.pro"
+    BASE_URL = "https://mediux.io"
 
     @classmethod
     def get_movie_url(cls, tmdb_id: str) -> str:
@@ -259,14 +233,8 @@ class MediuxConfig:
 
     @classmethod
     def get_set_url_pattern(cls) -> str:
-        """Get regex pattern for Mediux set URLs."""
-        return r"https://mediux\.pro/sets/\d+"
-
-    # UI Text constants for status messages
-    MOVIE_UPDATING_TEXT = "Updating movie data"
-    MOVIE_UPDATE_SUCCESS = "Movie updated successfully"
-    SHOW_UPDATING_TEXT = "Updating show data"
-    SHOW_UPDATE_SUCCESS = "Show updated successfully"
+        """Get regex pattern for Mediux set URLs, old and new domain."""
+        return r"https://mediux\.(?:pro|io)/sets/\d+"
 
 
 class FileSystemConstants:
@@ -295,23 +263,7 @@ class FileSystemConstants:
 
     # Cache filenames
     INTELLIGENT_CACHE_FILENAME = "intelligent_cache.pkl"
-
-
-class WebSelectors:
-    """Centralized XPath and CSS selectors for web elements.
-
-    This class organizes all XPath patterns and selectors used in web scraping,
-    making them easy to find, update, and maintain.
-    """
-
-    # Button selectors
-    SIGN_IN_BUTTON = "//button[contains(text(), 'Sign In')]"
-    USER_BUTTON = "//button[contains(text(), '{nickname}')]"
-
-    @classmethod
-    def get_user_button(cls, nickname: str) -> str:
-        """Get XPath for user button with specific nickname."""
-        return cls.USER_BUTTON.format(nickname=nickname)
+    SYNC_STATE_FILENAME = "sync_state.json"
 
 
 class MediaProcessingConfig:
@@ -327,12 +279,9 @@ class MediaProcessingConfig:
         sonarr_api_key: str | None = None,
         sonarr_endpoint: str | None = None,
         process_all: bool = False,
-        retry_on_yaml_failure: bool = True,
         preferred_users: list | None = None,
         excluded_users: list | None = None,
-        disable_season_fix: bool = False,
         remove_paths: list | None = None,
-        mediux_url: str | None = None,
     ):
         """Initialize media processing configuration.
 
@@ -341,23 +290,17 @@ class MediaProcessingConfig:
             sonarr_api_key: Sonarr API key (optional)
             sonarr_endpoint: Sonarr endpoint URL (optional)
             process_all: Whether to process all items regardless of existing YAML
-            retry_on_yaml_failure: Whether to retry on YAML parsing failures
             preferred_users: List of preferred user names
             excluded_users: List of excluded user names
-            disable_season_fix: Whether to disable automatic season fix
             remove_paths: List of YAML paths to remove during filtering
-            mediux_url: Direct Mediux URL to scrape (optional, bypasses Plex library discovery)
         """
         self.api_key = api_key
         self.sonarr_api_key = sonarr_api_key
         self.sonarr_endpoint = sonarr_endpoint
         self.process_all = process_all
-        self.retry_on_yaml_failure = retry_on_yaml_failure
         self.preferred_users = preferred_users or []
         self.excluded_users = excluded_users or []
-        self.disable_season_fix = disable_season_fix
         self.remove_paths = remove_paths or []
-        self.mediux_url = mediux_url
         self.logger = logging.getLogger(self.__class__.__module__)
 
 

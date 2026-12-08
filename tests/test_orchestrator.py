@@ -3,7 +3,6 @@
 import types
 
 import pytest
-from selenium.common.exceptions import WebDriverException
 
 import modules.orchestrator as orchestrator_module
 
@@ -41,7 +40,6 @@ def test_cleanup_phase_summary_uses_logger_not_print(mocker, caplog, capsys):
     mocker.patch("modules.file_manager.FileWriter.write_data_to_files")
     context = types.SimpleNamespace(
         updated_titles_list=[("Movie A", "613", "613", "movie")],
-        fixed_titles_list=[],
         new_data={},
     )
 
@@ -53,7 +51,6 @@ def test_cleanup_phase_summary_uses_logger_not_print(mocker, caplog, capsys):
             output_dir_global=None,
             discord_webhook_url_global=None,
             media_ids_to_process=[],
-            webdriver_manager=mocker.MagicMock(),
             duration=1.0,
         )
 
@@ -62,52 +59,9 @@ def test_cleanup_phase_summary_uses_logger_not_print(mocker, caplog, capsys):
     assert any("Movie A" in record.getMessage() for record in caplog.records)
 
 
-def test_process_media_phase_recovers_from_webdriver_crash_and_continues(mocker):
-    """A browser-level crash (e.g. Chrome's 'tab crashed') on one item must not
-    abort the remaining items in the batch - it should trigger the same
-    driver-reinit/relogin recovery used for timeouts and move on.
-
-    The item that crashed the browser is retried once after the recovery
-    (three process calls for two items: the crash, the retry, then item two),
-    because the crash says nothing about that item and dropping it silently
-    loses a title from the run."""
-    process_mock = mocker.patch(
-        "modules.media_processing.process_single_media_item",
-        side_effect=[WebDriverException("tab crashed"), None, None],
-    )
-    webdriver_manager = mocker.MagicMock()
-    login_manager = mocker.MagicMock()
-
-    orchestrator_module._process_media_phase(
-        media_ids_to_process=[
-            ("111", "Show A", "tmdb_id", "tv"),
-            ("222", "Show B", "tmdb_id", "tv"),
-        ],
-        folder_map_for_media={},
-        config=mocker.MagicMock(),
-        context=mocker.MagicMock(),
-        webdriver_manager=webdriver_manager,
-        login_manager=login_manager,
-        headless=True,
-        profile_path=None,
-        chromedriver_path=None,
-        username="user",
-        password="pass",
-        nickname="nick",
-    )
-
-    assert process_mock.call_count == 3
-    # The retry must re-run the item that crashed, not skip ahead.
-    assert process_mock.call_args_list[0] == process_mock.call_args_list[1]
-    webdriver_manager.safe_quit_driver.assert_called_once()
-    webdriver_manager.init_driver.assert_called_once()
-    login_manager.login.assert_called_once()
-
-
 def _failure_context():
     return types.SimpleNamespace(
         updated_titles_list=[("Undone", "TVDB: 357847", "80752", "tv")],
-        fixed_titles_list=[],
         new_data={},
     )
 
@@ -130,10 +84,9 @@ def test_cleanup_phase_does_not_claim_success_when_the_run_failed(mocker, caplog
             output_dir_global=None,
             discord_webhook_url_global="https://discord.com/api/webhooks/1/abc",
             media_ids_to_process=[("80752", "Undone", "tmdb_id", "tv")],
-            webdriver_manager=mocker.MagicMock(),
             duration=12.5,
             success=False,
-            failure_reason="WebDriverException: tab crashed",
+            failure_reason="MediuxAPIError: tab crashed",
         )
 
     messages = [record.getMessage() for record in caplog.records]
@@ -145,10 +98,11 @@ def test_cleanup_phase_does_not_claim_success_when_the_run_failed(mocker, caplog
         for record in caplog.records
     )
 
+    # The title list does not repeat the failure; run() sends that on its own.
     notifier.send_notification.assert_called_once()
     sent_message = notifier.send_notification.call_args.kwargs["message"]
-    assert "did not complete successfully" in sent_message
-    assert "tab crashed" in sent_message
+    assert sent_message.startswith("Titles updated before the run stopped:")
+    assert "tab crashed" not in sent_message
 
 
 def test_cleanup_phase_still_reports_success_on_a_clean_run(mocker, caplog):
@@ -167,7 +121,6 @@ def test_cleanup_phase_still_reports_success_on_a_clean_run(mocker, caplog):
             output_dir_global=None,
             discord_webhook_url_global="https://discord.com/api/webhooks/1/abc",
             media_ids_to_process=[("80752", "Undone", "tmdb_id", "tv")],
-            webdriver_manager=mocker.MagicMock(),
             duration=12.5,
         )
 
@@ -175,7 +128,7 @@ def test_cleanup_phase_still_reports_success_on_a_clean_run(mocker, caplog):
         "completed successfully" in record.getMessage() for record in caplog.records
     )
     sent_message = notifier.send_notification.call_args.kwargs["message"]
-    assert "did not complete successfully" not in sent_message
+    assert sent_message.startswith("Newly processed/updated titles:")
 
 
 def test_cleanup_phase_writes_collected_data_even_when_the_run_failed(mocker):
@@ -191,7 +144,6 @@ def test_cleanup_phase_writes_collected_data_even_when_the_run_failed(mocker):
         output_dir_global=None,
         discord_webhook_url_global=None,
         media_ids_to_process=[],
-        webdriver_manager=mocker.MagicMock(),
         duration=1.0,
         success=False,
         failure_reason="RuntimeError: boom",
@@ -219,58 +171,38 @@ def test_an_aborted_phase_is_still_a_failed_run():
         processed=12,
         failed=1,
         aborted=True,
-        abort_reason="the WebDriver could not be recovered",
+        abort_reason="3 consecutive items failed",
     )
 
     assert result.succeeded is False
     assert result.abort_reason
 
 
-def test_unverified_key_shows_are_surfaced_in_the_run_summary(mocker, caplog):
-    """A TV show scraped without a TVDB ID skips the mismatched-key rejection
-    entirely, so a foreign poster set would be accepted silently. The summary
-    has to say so, otherwise a user without Sonarr never learns the check is
-    off."""
-    mocker.patch("modules.file_manager.FileWriter.write_data_to_files")
-    context = types.SimpleNamespace(
-        updated_titles_list=[],
-        fixed_titles_list=[],
-        new_data={},
-        unverified_key_titles_list=[("Undone", "80752")],
+@pytest.mark.parametrize(
+    "url",
+    ["https://mediux.io/sets/33055", "https://mediux.io/boxsets/1", "https://x.io/a"],
+)
+def test_only_title_urls_are_accepted_as_a_direct_url(url):
+    """A set id read as a TMDB id would fetch an unrelated title."""
+    with pytest.raises(ValueError):
+        orchestrator_module.parse_mediux_url(url)
+
+
+def test_direct_url_media_types():
+    assert orchestrator_module.parse_mediux_url("https://mediux.pro/movies/5")[3] == (
+        "movie"
+    )
+    assert orchestrator_module.parse_mediux_url("https://mediux.io/shows/5")[3] == "tv"
+
+
+def test_rate_limited_failure_notification_is_resent(mocker):
+    sleep = mocker.patch("modules.orchestrator.time.sleep")
+    send = mocker.patch(
+        "modules.external_services.DiscordNotifier.send_notification",
+        side_effect=[(False, 3), (True, None)],
     )
 
-    with caplog.at_level("WARNING"):
-        orchestrator_module._cleanup_phase(
-            context=context,
-            cache_manager=mocker.MagicMock(),
-            intelligent_cache_manager=None,
-            output_dir_global=None,
-            discord_webhook_url_global=None,
-            media_ids_to_process=[],
-            webdriver_manager=mocker.MagicMock(),
-            duration=1.0,
-        )
+    orchestrator_module._notify_problem("https://discord.com/api/webhooks/1/a", "x")
 
-    messages = "\n".join(record.getMessage() for record in caplog.records)
-    assert "without top-level key verification" in messages
-    assert "Undone" in messages
-    assert "80752" in messages
-
-
-def test_cleanup_phase_tolerates_a_context_without_the_unverified_list(mocker):
-    """The summary must not explode on a context that predates the attribute."""
-    mocker.patch("modules.file_manager.FileWriter.write_data_to_files")
-    context = types.SimpleNamespace(
-        updated_titles_list=[], fixed_titles_list=[], new_data={}
-    )
-
-    orchestrator_module._cleanup_phase(
-        context=context,
-        cache_manager=mocker.MagicMock(),
-        intelligent_cache_manager=None,
-        output_dir_global=None,
-        discord_webhook_url_global=None,
-        media_ids_to_process=[],
-        webdriver_manager=mocker.MagicMock(),
-        duration=1.0,
-    )
+    sleep.assert_called_once_with(3)
+    assert send.call_count == 2

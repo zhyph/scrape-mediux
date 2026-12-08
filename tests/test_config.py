@@ -1,6 +1,7 @@
 """Regression tests for ConfigManager's multi-source config resolution."""
 
 import json
+import sys
 
 from modules.config import ConfigManager, sanitize_for_logging
 
@@ -16,7 +17,6 @@ def test_create_argument_parser_defaults_bool_flags_to_none():
     args = parser.parse_args([])
 
     assert args.copy_only is None
-    assert args.disable_season_fix is None
     assert args.disable_cache is None
     assert args.clear_cache is None
 
@@ -202,97 +202,6 @@ def test_load_config_file_does_not_log_a_webhook_url(tmp_path, caplog):
     assert "[REDACTED]" in logged
 
 
-def test_blank_profile_path_in_config_file_does_not_become_slash_profile(monkeypatch):
-    """config.example.json ships `"profile_path": ""`. Treating an empty string
-    as "not provided" made the resolver fall through to a hardcoded "/profile"
-    default, so a local (non-Docker) install launched Chrome with
-    --user-data-dir=/profile - a path an unprivileged user cannot create at the
-    filesystem root. The container gets /profile from PROFILE_PATH in the
-    Dockerfile instead, so the resolved value here must stay empty."""
-    monkeypatch.delenv("PROFILE_PATH", raising=False)
-    config_manager = ConfigManager()
-
-    result = config_manager._resolve_config_value(
-        arg_val=None,
-        env_var_name="PROFILE_PATH",
-        config_key="profile_path",
-        file_config={"profile_path": ""},
-    )
-
-    assert result is None
-    # scraper.setup_chrome_options gates --user-data-dir on truthiness.
-    assert not result
-
-
-def test_profile_path_still_honours_the_container_env_var(monkeypatch):
-    """The Docker image sets PROFILE_PATH=/profile, which must still win over
-    the blank placeholder in the bundled config.example.json."""
-    monkeypatch.setenv("PROFILE_PATH", "/profile")
-    config_manager = ConfigManager()
-
-    result = config_manager._resolve_config_value(
-        arg_val=None,
-        env_var_name="PROFILE_PATH",
-        config_key="profile_path",
-        file_config={"profile_path": ""},
-    )
-
-    assert result == "/profile"
-
-
-def _resolve_profile_path(tmp_path, monkeypatch, file_config, argv_extra=()):
-    """Resolve profile_path the way main.py does, from a given config.json."""
-    import json
-
-    from modules.config import ConfigManager
-
-    base = {
-        "api_key": "k",
-        "username": "u",
-        "password": "p",
-        "nickname": "n",
-        "plex_url": "http://x",
-        "plex_token": "t",
-        "plex_libraries": ["Movies"],
-    }
-    base.update(file_config)
-    cfg = tmp_path / "config.json"
-    cfg.write_text(json.dumps(base))
-    monkeypatch.delenv("PROFILE_PATH", raising=False)
-    monkeypatch.setattr("sys.argv", ["main.py", "--config_path", str(cfg), *argv_extra])
-    return ConfigManager().parse_arguments_and_load_config()["profile_path"]
-
-
-def test_legacy_install_without_profile_path_keeps_the_old_default(
-    tmp_path, monkeypatch
-):
-    """
-    The profile directory holds the user's logged-in Mediux session. An install
-    that never set profile_path has always resolved to '/profile'; resolving to
-    None instead silently drops the session and forces a login every run.
-    """
-    assert _resolve_profile_path(tmp_path, monkeypatch, {}) == "/profile"
-
-
-def test_blank_profile_path_does_not_promote_to_the_default(tmp_path, monkeypatch):
-    """
-    config.example.json ships `"profile_path": ""`, which has always meant "no
-    profile directory". Treating it as unset would point an unprivileged local
-    install at /profile, which it cannot create.
-    """
-    result = _resolve_profile_path(tmp_path, monkeypatch, {"profile_path": ""})
-    assert result == ""
-    assert not result, "must be falsy so no --user-data-dir flag is added"
-
-
-def test_explicit_profile_path_still_wins(tmp_path, monkeypatch):
-    """A configured path must be used verbatim."""
-    assert (
-        _resolve_profile_path(tmp_path, monkeypatch, {"profile_path": "./profile"})
-        == "./profile"
-    )
-
-
 def _resolve(tmp_path, monkeypatch, file_config, argv_extra=(), env=None):
     import json
 
@@ -300,9 +209,6 @@ def _resolve(tmp_path, monkeypatch, file_config, argv_extra=(), env=None):
 
     base = {
         "api_key": "k",
-        "username": "u",
-        "password": "p",
-        "nickname": "n",
         "plex_url": "http://x",
         "plex_token": "t",
         "plex_libraries": ["Movies"],
@@ -374,3 +280,35 @@ def test_configure_output_paths_is_a_noop_without_a_value():
     configure_output_paths(None)
     configure_output_paths("")
     assert before == FileSystemConstants.KOMETA_DIR
+
+
+def test_config_from_the_browser_version_still_loads(tmp_path, monkeypatch):
+    """Removed keys are ignored rather than rejected."""
+    config_file = tmp_path / "config.json"
+    config_file.write_text(
+        json.dumps(
+            {
+                "api_key": "k",
+                "plex_url": "http://plex.local:32400",
+                "plex_token": "t",
+                "plex_libraries": ["Movies"],
+                "username": "u",
+                "password": "p",
+                "nickname": "n",
+                "headless": True,
+                "profile_path": "/profile",
+                "chromedriver_path": "/usr/bin/chromedriver",
+                "retry_on_yaml_failure": True,
+                "disable_season_fix": True,
+            }
+        )
+    )
+    monkeypatch.setenv("CHROMEDRIVER_PATH", "/usr/bin/chromedriver")
+    monkeypatch.setattr(sys, "argv", ["main.py", "--config_path", str(config_file)])
+
+    manager = ConfigManager()
+    settings = manager.parse_arguments_and_load_config()
+    manager.validate_config(settings)
+
+    assert "username" not in settings
+    assert settings["plex_libraries"] == ["Movies"]

@@ -1,16 +1,16 @@
 # Mediux Poster Scraper
 
-Automates scraping of movie and TV show poster metadata from [Mediux](https://mediux.pro) using TMDB IDs sourced from your Plex server. Outputs YAML for [Kometa](https://kometa.wiki/en/latest/kometa/guides/mediux/?h=mediux) and a bulk URL file for [plex-poster-set-helper](https://github.com/bbrown430/plex-poster-set-helper).
+Collects movie and TV show poster metadata from [Mediux](https://mediux.io) through its [public API](https://docs.mediux.io/api/), using TMDB IDs sourced from your Plex server. No Mediux account or browser is needed. Outputs YAML for [Kometa](https://kometa.wiki/en/latest/kometa/guides/mediux/?h=mediux) and a bulk URL file for [plex-poster-set-helper](https://github.com/bbrown430/plex-poster-set-helper).
 
 ## Features
 
-- **Automatic login** to Mediux with Chrome/Chromium
+- **Public API client** - no login, spaced requests, honours rate limits
 - **Plex integration** — discovers your library via TMDB IDs automatically
 - **Smart caching** — TTL-based, memory-limited cache avoids redundant API calls
 - **YAML field filtering** — path-based wildcard patterns to strip unwanted fields
-- **YAML validation** — detects and auto-fixes malformed season structures
+- **Incremental runs** - follows the Mediux change feed instead of re-checking every title
 - **User prioritization** — prefer or exclude specific Mediux users per item
-- **Discord notifications** — optional webhook alerts for newly processed titles
+- **Discord notifications** — optional webhook alerts for newly processed titles and failed runs
 - **Cron scheduling** — run on a schedule directly from Docker
 - **Graceful shutdown** — saves all processed data on early termination
 
@@ -43,7 +43,6 @@ services:
     volumes:
       - /path/to/config:/config          # REQUIRED — config.json lives here
       - /path/to/config/cache:/app/out   # RECOMMENDED — persists cache between runs
-      - /path/to/config/profile:/profile # RECOMMENDED — persists Chrome login session
       - /path/to/kometa/metadata:/out    # OPTIONAL — must match output_dir in config
 ```
 
@@ -72,12 +71,11 @@ services:
 ### Running as a non-root user
 
 By default the container runs as `root`, which means files it writes into your
-mounted `/out`, `/app/out` and `/profile` directories are owned by root on the
-host.
+mounted `/out` and `/app/out` directories are owned by root on the host.
 
 Set `PUID` and `PGID` to run as a specific user instead. On startup the
-entrypoint creates (or reuses) that uid/gid, chowns `/app`, `/config`,
-`/profile` and `/out` to match, and then drops privileges. Use your own ids:
+entrypoint creates (or reuses) that uid/gid, chowns `/app`, `/config` and
+`/out` to match, and then drops privileges. Use your own ids:
 
 ```bash
 id -u   # PUID
@@ -109,10 +107,10 @@ pip install -r requirements.txt
 python main.py --config_path /path/to/config
 ```
 
-To scrape one title without touching Plex at all:
+To fetch one title without touching Plex at all:
 
 ```bash
-python main.py --mediux_url "https://mediux.pro/movies/12345"
+python main.py --mediux_url "https://mediux.io/movies/12345"
 ```
 
 All CLI arguments are optional and override their `config.json` equivalents. `--config_path` defaults to `/config`.
@@ -125,7 +123,7 @@ All CLI arguments are optional and override their `config.json` equivalents. `--
 cp config.example.json config.json
 ```
 
-Edit `config.json` with your credentials and preferences. Full schema with all defaults:
+Edit `config.json` with your Plex and TMDB keys and your preferences. Full schema with all defaults:
 
 ```json
 {
@@ -133,24 +131,16 @@ Edit `config.json` with your credentials and preferences. Full schema with all d
   "plex_token": "your_plex_token",
   "plex_libraries": ["Movies", "TV Shows"],
   "api_key": "your_tmdb_api_key",
-  "username": "your_mediux_username",
-  "password": "your_mediux_password",
-  "nickname": "your_mediux_nickname",
-  "headless": true,
   "sonarr_endpoint": "your_sonarr_endpoint",
   "sonarr_api_key": "your_sonarr_api_key",
   "output_dir": "/path/to/output_dir",
-  "profile_path": "/path/to/chrome_profile",
   "cron": "0 2 * * *",
   "process_all": false,
   "reset_removed_posters": false,
   "TZ": "Etc/UTC",
-  "chromedriver_path": "/path/to/chromedriver",
-  "retry_on_yaml_failure": false,
   "preferred_users": ["User1", "User2"],
   "excluded_users": ["UserToIgnore"],
   "discord_webhook_url": "https://discord.com/api/webhooks/...",
-  "disable_season_fix": false,
   "remove_paths": [],
   "disable_cache": false,
   "clear_cache": false,
@@ -178,29 +168,13 @@ Edit `config.json` with your credentials and preferences. Full schema with all d
 | `plex_token` | yes | Plex auth token — [how to find it](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/) |
 | `plex_libraries` | yes | Library names to scan (case-sensitive), e.g. `["Movies", "TV Shows"]` |
 
-### Mediux Credentials
-
-| Field | Required | Description |
-|---|---|---|
-| `username` | yes | Mediux login username |
-| `password` | yes | Mediux login password |
-| `nickname` | yes | Mediux display nickname (shown after login) |
-
 ### TMDB / Sonarr
 
 | Field | Required | Description |
 |---|---|---|
-| `api_key` | no | TMDB API Read Access Token — fallback only. Get one from [TMDB settings](https://www.themoviedb.org/settings/api) |
+| `api_key` | yes | TMDB API Read Access Token. Get one from [TMDB settings](https://www.themoviedb.org/settings/api) |
 | `sonarr_endpoint` | no | Sonarr base URL, used to enrich TV series data |
 | `sonarr_api_key` | no | Sonarr API key |
-
-### Browser
-
-| Field | Default | Description |
-|---|---|---|
-| `headless` | `true` | Run Chrome headlessly. Set `false` to watch/debug — don't minimize the window |
-| `profile_path` | — (`/profile` in Docker) | Chrome profile directory. Persists your Mediux session to avoid re-logging in. Leave blank on a local install and Chrome uses a throwaway profile |
-| `chromedriver_path` | — | Path to ChromeDriver. Omit to auto-manage via `webdriver-manager` |
 
 ### Output
 
@@ -208,7 +182,6 @@ Edit `config.json` with your credentials and preferences. Full schema with all d
 |---|---|---|
 | `output_dir` | — | Directory where Kometa YAML and `ppsh-bulk.txt` are written |
 | `remove_paths` | `[]` | YAML field patterns to strip — see [YAML Field Filtering](#yaml-field-filtering) |
-| `disable_season_fix` | `false` | Skip auto-fix for malformed `seasons:` blocks in TV YAML |
 
 ### Scheduling & Behaviour
 
@@ -216,20 +189,19 @@ Edit `config.json` with your credentials and preferences. Full schema with all d
 |---|---|---|
 | `cron` | — | Cron expression for recurring runs, e.g. `"0 2 * * *"` |
 | `TZ` | — | Timezone for cron and log timestamps. Also settable with `--tz` or the `TZ` environment variable |
-| `process_all` | `false` | Re-process every item, ignoring cache |
-| `retry_on_yaml_failure` | `false` | Reload page and retry if YAML extraction fails |
-| `reset_removed_posters` | `false` | Before each run, switch any movie, show or season showing the MediUX "removed" notice back to a Plex poster, and re-scrape that title |
-| `preferred_users` | `[]` | Mediux usernames to prefer (case-sensitive, checked in order) |
-| `excluded_users` | `[]` | Mediux usernames to skip entirely (case-sensitive) |
-| `discord_webhook_url` | — | Discord webhook URL for run-complete notifications |
+| `process_all` | `false` | Fetch every item again, including those already in YAML or unchanged |
+| `reset_removed_posters` | `false` | Before each run, switch any movie, show or season showing the MediUX "removed" notice back to a Plex poster, and fetch that title again |
+| `preferred_users` | `[]` | Mediux usernames to prefer (case-insensitive, checked in order) |
+| `excluded_users` | `[]` | Mediux usernames to skip entirely (case-insensitive) |
+| `discord_webhook_url` | — | Discord webhook URL for updated titles and failed runs |
 | `disable_ssl_verification` | `false` | Skip HTTPS certificate checks. Use only for local setups |
 
 ### Cache
 
 | Field | Default | Description |
 |---|---|---|
-| `disable_cache` | `false` | Disable cache entirely (fresh start every run) |
-| `clear_cache` | `false` | Delete cache files before running |
+| `disable_cache` | `false` | Disable cache and sync state (fresh start every run) |
+| `clear_cache` | `false` | Delete cache and sync state files before running |
 | `out_dir` | `./out` | Base working directory: the Kometa YAML, `ppsh-bulk.txt` and the cache all live under it. Distinct from `output_dir`, which is the separate destination the finished files are copied to |
 | `cache_dir` | value of `out_dir` | Where cache files are stored |
 | `max_cache_size` | `1000` | Max entries per cache namespace |
@@ -239,6 +211,24 @@ Edit `config.json` with your credentials and preferences. Full schema with all d
 | `namespace_configs` | — | Per-namespace cache overrides (e.g. `tmdb_api`, `sonarr_api`) |
 
 </details>
+
+---
+
+## What a run fetches
+
+For each title the most downloaded set is used, including collection sets for
+movies. `preferred_users` goes first and `excluded_users` is never used.
+
+- Movies and ended shows already in the YAML are left alone.
+- Everything else is fetched once, then again only when the Mediux change feed
+  lists a new or edited set for it, or its YAML entry disappears. This is
+  recorded in `sync_state.json` in the cache directory.
+- A title Mediux does not have is looked up again after 7 days.
+- If runs are more than 13 days apart, or the feed cannot be read, every title
+  not covered by the first rule is checked again.
+
+A set that is deleted or hidden on Mediux is not announced by the feed. Use
+`process_all` to rebuild from what is available now.
 
 ---
 
@@ -284,27 +274,19 @@ All arguments override their `config.json` counterparts. Only `--config_path` is
 | `--plex_url` | Plex server URL |
 | `--plex_token` | Plex auth token |
 | `--plex_libraries` | Library names to scan |
-| `--mediux_url` | Scrape a single Mediux URL directly, e.g. `https://mediux.pro/movies/12345`. Bypasses Plex discovery entirely, and makes the Plex settings optional |
-| `--api_key` | TMDB Read Access Token (fallback only) |
-| `--username` | Mediux username |
-| `--password` | Mediux password |
-| `--nickname` | Mediux nickname |
-| `--profile_path` | Chrome profile directory |
+| `--mediux_url` | Fetch a single Mediux title URL directly, e.g. `https://mediux.io/movies/12345`. Bypasses Plex discovery entirely, and makes the Plex settings optional |
+| `--api_key` | TMDB Read Access Token |
 | `--sonarr_api_key` | Sonarr API key |
 | `--sonarr_endpoint` | Sonarr base URL |
-| `--headless` | Headless Chrome mode |
 | `--cron` | Cron schedule expression |
 | `--tz` | Timezone for cron and log timestamps, e.g. `Europe/Lisbon`. Also settable via the `TZ` environment variable or the `TZ` key in `config.json` |
 | `--output_dir` | Output directory |
 | `--process_all` | Re-process all items |
 | `--reset_removed_posters` | Replace MediUX removed-poster notices in Plex |
-| `--chromedriver_path` | ChromeDriver path |
-| `--retry_on_yaml_failure` | Retry on YAML extraction failure |
 | `--preferred_users` | Preferred Mediux usernames |
 | `--excluded_users` | Excluded Mediux usernames |
 | `--discord_webhook_url` | Discord webhook URL |
-| `--copy_only` | Only copy files to `output_dir`, skip scraping |
-| `--disable_season_fix` | Disable malformed season auto-fix |
+| `--copy_only` | Only copy files to `output_dir`, skip fetching |
 | `--remove_paths` | YAML field patterns to remove |
 | `--disable_cache` | Disable cache |
 | `--clear_cache` | Clear cache before run |
@@ -371,12 +353,9 @@ run, otherwise Docker will create a directory in its place.
 ### Contributing
 
 1. Branch off `develop`.
-2. Keep the two requirements files in sync. `requirements-docker.txt` must
-   mirror `requirements.txt` except for `webdriver-manager`, which the image
-   deliberately omits because it ships system Chromium and ChromeDriver.
-3. Make sure `pytest` and the ruff check above both pass. CI runs them on
+2. Make sure `pytest` and the ruff check above both pass. CI runs them on
    Python 3.12 and will not build or publish the image if either fails.
-4. Open a pull request. Pull requests build the image without publishing it.
+3. Open a pull request. Pull requests build the image without publishing it.
 
 ---
 
@@ -387,18 +366,15 @@ run, otherwise Docker will create a directory in its place.
 - *0% hit rate* — expected on first run or after `--clear_cache`
 - *Cache not loading* — check read/write permissions on `./out/`
 
-**YAML**
+**Mediux**
 
-- *Malformed structure* — check logs for auto-fix messages (enabled by default)
-- *Missing data* — verify the Mediux page for that title is accessible in your browser
-
-**Browser**
-
-- *Connection failed* — verify Chrome/Chromium is installed and `chromedriver_path` is correct
-- *Login issues* — delete the `./profile` directory to force a fresh login
+- *Missing data* - check that the title has a set on mediux.io from a creator you have not excluded
+- *Run aborted* - several titles in a row failed; the log shows the answer from the API. The next run tries them again
 
 ---
 
 ## Legacy
+
+The previous browser-based version, which logs into the Mediux website, is on the `legacy` branch (Docker tag `legacy`).
 
 If you rely on `root_folder`, use the `legacy_root_folder` branch or Docker tag. That feature is deprecated and will not return — the branch is frozen at the last stable version that supported it.

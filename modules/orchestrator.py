@@ -4,26 +4,27 @@ Orchestrator module for Mediux Scraper.
 This module coordinates the main execution flow of the Mediux scraper,
 including setup, media processing, and cleanup.
 
-The run is split into five phases, in this order:
+The run is split into four phases, in this order:
 
 1. Setup and configuration (:func:`_setup_phase`)
 2. Media discovery (:func:`_discover_media_phase`)
-3. Browser initialization (inline in :func:`run`)
-4. Media processing (:func:`_process_media_phase`)
-5. Cleanup and summary (:func:`_cleanup_phase`)
+3. Media processing (:func:`_process_media_phase`)
+4. Cleanup and summary (:func:`_cleanup_phase`)
+
+:func:`run` wraps them so every failed run sends one Discord message.
 """
 
 import logging
 import os
+import re
 import sys
 import time
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlparse
 
-from selenium.common.exceptions import TimeoutException, WebDriverException
 from tqdm import tqdm
 from tqdm.contrib.logging import logging_redirect_tqdm
-from urllib3.exceptions import ReadTimeoutError
 
 from modules.base import (
     FileSystemConstants,
@@ -37,17 +38,20 @@ from modules.intelligent_cache import (
     create_cache_manager_from_config,
     set_global_cache_manager,
 )
+from modules.mediux_api import MediuxClient
+from modules.sync_state import SyncState
 
 logger = logging.getLogger(__name__)
 
-# How many extra attempts a single media item gets after the WebDriver has been
-# recovered. Bounded so a permanently failing item cannot loop forever.
-MAX_ITEM_RETRIES = 1
+# Failed items in a row, with no successful query in between, before the rest of
+# the batch is skipped.
+MAX_CONSECUTIVE_FAILURES = 3
 
-# How many driver recoveries are tolerated without a single item succeeding in
-# between. Past this point the browser is treated as unusable and the rest of
-# the batch is skipped instead of being burned through one crash at a time.
-MAX_CONSECUTIVE_DRIVER_RECOVERIES = 3
+# Longest failure reason quoted in a notification.
+MAX_REASON_LENGTH = 300
+
+# Longest wait before resending a rate-limited failure notification.
+MAX_NOTIFICATION_WAIT = 60
 
 # Maximum number of updated titles listed in a single Discord message.
 MAX_TITLES_PER_DISCORD_MESSAGE = 15
@@ -78,7 +82,7 @@ class MediaProcessingResult:
     """Outcome of the media processing phase.
 
     Attributes:
-        processed: Items that completed without a WebDriver failure.
+        processed: Items that completed without an error.
         failed: Items that were given up on. Individual failures do not make
             the run a failure: the remaining items are still processed and
             written, so they are reported as a count instead.
@@ -202,7 +206,7 @@ def parse_mediux_url(mediux_url: str) -> tuple[str, str, str, str]:
     Parse a Mediux URL and extract media information.
 
     Args:
-        mediux_url: Mediux URL in format https://mediux.pro/shows|movies/id
+        mediux_url: Mediux URL in format https://mediux.io/shows|movies/id
 
     Returns:
         Tuple of (media_id, media_name, source, media_type) or raises ValueError
@@ -210,25 +214,20 @@ def parse_mediux_url(mediux_url: str) -> tuple[str, str, str, str]:
     Raises:
         ValueError: If URL format is invalid
     """
-    from urllib.parse import urlparse
-
     parsed_url = urlparse(mediux_url)
     path_parts = parsed_url.path.strip("/").split("/")
 
     # Mediux URL structure: /shows|movies/id
-    if len(path_parts) != 2:
+    if len(path_parts) != 2 or path_parts[0].lower() not in ("movies", "shows", "tv"):
         raise ValueError(
-            f"Invalid Mediux URL format: {mediux_url}. Expected: https://mediux.pro/movies/12345 or https://mediux.pro/shows/67890"
+            f"Invalid Mediux URL format: {mediux_url}. Expected: https://mediux.io/movies/12345 or https://mediux.io/shows/67890"
         )
 
     media_type_from_url = path_parts[0]
     media_id = path_parts[1]
 
     # Map to standardized media type
-    if "tv" in media_type_from_url.lower() or "show" in media_type_from_url.lower():
-        media_type = "tv"
-    else:
-        media_type = "movie"
+    media_type = "movie" if media_type_from_url.lower() == "movies" else "tv"
 
     # Use placeholder title - will be resolved during processing
     media_name = f"Mediux {media_type.title()} ID {media_id}"
@@ -264,12 +263,14 @@ def _setup_phase(context, cache_manager, plex_libraries):
     # Handle optional cache clearing
     if cache_manager.clear_cache_on_startup:
         logger.info("🧹 Clearing existing cache files...")
-        cache_file = cache_manager.get_cache_file_path(
-            FileSystemConstants.INTELLIGENT_CACHE_FILENAME
-        )
-        if os.path.exists(cache_file):
-            os.remove(cache_file)
-            logger.info(f"✅ Removed cache file: {cache_file}")
+        for filename in (
+            FileSystemConstants.INTELLIGENT_CACHE_FILENAME,
+            FileSystemConstants.SYNC_STATE_FILENAME,
+        ):
+            cache_file = cache_manager.get_cache_file_path(filename)
+            if os.path.exists(cache_file):
+                os.remove(cache_file)
+                logger.info(f"✅ Removed cache file: {cache_file}")
 
     # Load (or bypass) the intelligent cache
     if cache_manager.disable_cache:
@@ -320,7 +321,6 @@ def _discover_media_phase(mediux_url, plex_url, plex_token, plex_libraries):
         media_ids_to_process = [(media_id, title, source, media_type)]
         folder_map_for_media = {media_id: [("Direct URL", media_type)]}
         logger.info(f"📋 Created media item: ID={media_id}, Type={media_type}")
-        logger.info(f"📋 Will navigate directly to: {mediux_url}")
         return media_ids_to_process, folder_map_for_media
 
     logger.info("👤 Scanning for media IDs...")
@@ -361,62 +361,16 @@ def _discover_media_phase(mediux_url, plex_url, plex_token, plex_libraries):
     return media_ids_to_process, folder_map_for_media
 
 
-def _recover_driver(
-    webdriver_manager,
-    login_manager,
-    headless,
-    profile_path,
-    chromedriver_path,
-    username,
-    password,
-    nickname,
-) -> bool:
-    """Rebuild the WebDriver and log back into Mediux.
-
-    Returns:
-        True when the browser is usable again, False when the recovery itself
-        failed. A failed recovery is reported here instead of escaping as a raw
-        exception that would abort the whole run from inside an error handler.
-    """
-    try:
-        webdriver_manager.safe_quit_driver()
-        webdriver_manager.init_driver(
-            headless=headless,
-            profile_path=profile_path,
-            chromedriver_path=chromedriver_path,
-        )
-        login_manager.login(
-            username=username,
-            password=password,
-            nickname=nickname,
-        )
-    except Exception as e:  # noqa: BLE001 - recovery must not raise into the batch loop
-        logger.error(f"❌ WebDriver recovery failed: {e}")
-        return False
-    return True
-
-
 def _process_media_phase(
     media_ids_to_process,
     folder_map_for_media,
     config,
     context,
-    webdriver_manager,
-    login_manager,
-    headless,
-    profile_path,
-    chromedriver_path,
-    username,
-    password,
-    nickname,
 ) -> MediaProcessingResult:
-    """Phase 4: Iterate over media items, recovering from WebDriver failures.
+    """Phase 3: Iterate over media items.
 
-    A WebDriver-level failure (read timeout, dead session, crashed tab) rebuilds
-    the driver, logs back in, and then retries the item that failed, so the item
-    is not silently dropped. Both the per-item retries and the number of
-    consecutive recoveries are bounded, and a recovery that itself fails ends
-    the phase deliberately instead of escaping as a raw exception.
+    A failing item is logged, counted and left for the next run. After
+    MAX_CONSECUTIVE_FAILURES in a row the rest of the batch is skipped.
 
     Returns:
         A :class:`MediaProcessingResult` describing what happened.
@@ -428,7 +382,7 @@ def _process_media_phase(
     from modules.media_processing import process_single_media_item
 
     result = MediaProcessingResult()
-    consecutive_recoveries = 0
+    consecutive_failures = 0
 
     with logging_redirect_tqdm():
         for (
@@ -441,82 +395,37 @@ def _process_media_phase(
             desc="Processing media",
             disable=not _is_interactive(),
         ):
-            retries = 0
-            while True:
-                try:
-                    process_single_media_item(
-                        media_id_from_folder=media_id_from_folder,
-                        media_name=media_name,
-                        external_source_type=external_source_type,
-                        folder_map_for_media=folder_map_for_media,
-                        config=config,
-                        media_type_from_plex=media_type_from_plex,
-                        context=context,
+            try:
+                queried = process_single_media_item(
+                    media_id_from_folder=media_id_from_folder,
+                    media_name=media_name,
+                    external_source_type=external_source_type,
+                    folder_map_for_media=folder_map_for_media,
+                    config=config,
+                    media_type_from_plex=media_type_from_plex,
+                    context=context,
+                )
+            except Exception as e:  # noqa: BLE001 - one title must not stop the batch
+                logger.error(
+                    f"Failed to process '{media_name}': {type(e).__name__}: {e}"
+                )
+                result.failed += 1
+                consecutive_failures += 1
+                if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                    result.aborted = True
+                    result.abort_reason = (
+                        f"{consecutive_failures} consecutive items failed, last "
+                        f"with {type(e).__name__}: {e}"
                     )
-                except (ReadTimeoutError, TimeoutException, WebDriverException) as e:
                     logger.error(
-                        f"A WebDriver error occurred while processing "
-                        f"'{media_name}': {e}"
+                        f"❌ Aborting media processing: {result.abort_reason}."
                     )
-
-                    if consecutive_recoveries >= MAX_CONSECUTIVE_DRIVER_RECOVERIES:
-                        result.failed += 1
-                        result.aborted = True
-                        result.abort_reason = (
-                            "the WebDriver kept failing after "
-                            f"{MAX_CONSECUTIVE_DRIVER_RECOVERIES} consecutive "
-                            "recoveries, so the remaining media items were skipped"
-                        )
-                        logger.error(
-                            f"❌ Aborting media processing: {result.abort_reason}."
-                        )
-                        return result
-
-                    consecutive_recoveries += 1
-                    logger.info(
-                        "🔄 Re-initializing WebDriver and logging in again "
-                        f"(recovery {consecutive_recoveries}/"
-                        f"{MAX_CONSECUTIVE_DRIVER_RECOVERIES})."
-                    )
-                    if not _recover_driver(
-                        webdriver_manager=webdriver_manager,
-                        login_manager=login_manager,
-                        headless=headless,
-                        profile_path=profile_path,
-                        chromedriver_path=chromedriver_path,
-                        username=username,
-                        password=password,
-                        nickname=nickname,
-                    ):
-                        result.failed += 1
-                        result.aborted = True
-                        result.abort_reason = (
-                            "the WebDriver could not be recovered, so the "
-                            "remaining media items were skipped"
-                        )
-                        logger.error(
-                            f"❌ Aborting media processing: {result.abort_reason}."
-                        )
-                        return result
-
-                    if retries >= MAX_ITEM_RETRIES:
-                        result.failed += 1
-                        logger.error(
-                            f"⏭️  Giving up on '{media_name}' after "
-                            f"{retries + 1} WebDriver failures; continuing with "
-                            "the remaining items."
-                        )
-                        break
-
-                    retries += 1
-                    logger.info(
-                        f"🔁 Retrying '{media_name}' now that the WebDriver has "
-                        "been recovered."
-                    )
-                else:
-                    result.processed += 1
-                    consecutive_recoveries = 0
                     break
+            else:
+                result.processed += 1
+                # A skipped item says nothing about whether MediUX is reachable.
+                if queried:
+                    consecutive_failures = 0
 
     return result
 
@@ -537,6 +446,57 @@ def _reset_removed_posters_phase(plex_url, plex_token, plex_libraries) -> None:
         logger.error(f"❌ Removed-poster check failed: {e}")
 
 
+def _send_title_list(webhook_url: str, titles: list, success: bool) -> None:
+    """Report the updated titles, in chunks Discord accepts."""
+    from modules.external_services import DiscordNotifier
+
+    discord_notifier = DiscordNotifier()
+    logger.info("👤 Sending Discord notifications...")
+    max_titles_per_message = MAX_TITLES_PER_DISCORD_MESSAGE
+    num_titles = len(titles)
+    rate_limited = False
+    wait_time = None
+
+    header = (
+        "Newly processed/updated titles:"
+        if success
+        else "Titles updated before the run stopped:"
+    )
+
+    for i in range(0, num_titles, max_titles_per_message):
+        chunk = titles[i : i + max_titles_per_message]
+        display_strings = []
+        for media_name, log_id_str, tmdb_id, media_type in chunk:
+            url = (
+                MediuxConfig.get_movie_url(tmdb_id)
+                if media_type == "movie"
+                else MediuxConfig.get_show_url(tmdb_id)
+            )
+            display_strings.append(f"{media_name} ({log_id_str}) - <{url}>")
+
+        message_content = header + "\n- " + "\n- ".join(display_strings)
+        if (
+            num_titles > max_titles_per_message
+            and i + max_titles_per_message < num_titles
+        ):
+            message_content += (
+                f"\n...and {num_titles - (i + max_titles_per_message)} more titles."
+            )
+
+        success_sending, wait_time_value = discord_notifier.send_notification(
+            webhook_url=webhook_url, message=message_content
+        )
+        if not success_sending:
+            rate_limited = True
+            wait_time = wait_time_value
+            break
+
+    if rate_limited and wait_time:
+        DiscordNotifier.send_rate_limited_message(webhook_url, num_titles, wait_time)
+    elif rate_limited:
+        DiscordNotifier.send_rate_limited_message(webhook_url, num_titles)
+
+
 def _cleanup_phase(
     context,
     cache_manager,
@@ -544,22 +504,23 @@ def _cleanup_phase(
     output_dir_global,
     discord_webhook_url_global,
     media_ids_to_process,
-    webdriver_manager,
     duration,
     success: bool = True,
     failure_reason: str | None = None,
+    state: SyncState | None = None,
 ):
-    """Phase 5: Save cache, write output files, log summary, send notifications.
+    """Phase 4: Save cache, write output files, log summary, send notifications.
 
     This runs on both the success and the failure path, because data already
-    scraped must not be thrown away when a later step fails. What it must not
-    do on the failure path is claim the run succeeded, so the closing banner
-    and the Discord message both reflect ``success``.
+    collected must not be thrown away when a later step fails. What it must not
+    do on the failure path is claim the run succeeded or advance the sync
+    state. The failure notification itself is sent by :func:`run`.
 
     Args:
         success: Whether the run completed without a fatal problem.
         failure_reason: Short description of what went wrong, used in the
-            closing banner and in the Discord message when ``success`` is False.
+            closing banner when ``success`` is False.
+        state: Sync state, saved only after a successful write.
     """
     separator = "=" * 60
     logger.info(f"\n{separator}\n🧹 CLEANUP & SUMMARY\n{separator}")
@@ -590,8 +551,9 @@ def _cleanup_phase(
         output_dir_global=output_dir_global,
     )
 
-    logger.info("👤 Shutting down...")
-    webdriver_manager.safe_quit_driver()
+    # After the YAML, so a failed write leaves the titles to be fetched again.
+    if success and state is not None:
+        state.save()
 
     # Final results summary
     logger.info(f"\n{separator}\n📊 FINAL RESULTS\n{separator}")
@@ -607,42 +569,6 @@ def _cleanup_phase(
             logger.info(f"   • {media_name} ({log_id_str}) - {url}")
     else:
         logger.info("📋 No titles were updated - all content was up to date")
-
-    # Titles that were both fixed and updated. Cross-referencing is done on the
-    # structured identity (TMDB id + media type), not on the rendered
-    # "Name (id)" string, so neither a change to the display format nor two
-    # titles sharing a display name can mis-bucket an entry.
-    updated_identities = {
-        (tmdb_id, media_type)
-        for _, _, tmdb_id, media_type in context.updated_titles_list
-    }
-    truly_fixed_and_updated = [
-        f"{fixed_name} ({fixed_id_str})"
-        for fixed_name, fixed_id_str, fixed_tmdb_id, fixed_media_type in (
-            context.fixed_titles_list
-        )
-        if (fixed_tmdb_id, fixed_media_type) in updated_identities
-    ]
-
-    if truly_fixed_and_updated:
-        logger.info(
-            f"🔧 {len(truly_fixed_and_updated)} titles had YAML structure fixed:"
-        )
-        for title in truly_fixed_and_updated:
-            logger.info(f"   • {title}")
-
-    # Shows whose scraped top-level key could not be verified. Without a TVDB
-    # ID there is nothing trustworthy to compare the key against, so a poster
-    # set belonging to another title would have been accepted silently.
-    unverified = getattr(context, "unverified_key_titles_list", None) or []
-    if unverified:
-        logger.warning(
-            f"⚠️  {len(unverified)} TV show(s) were scraped without top-level key "
-            "verification because no TVDB ID was available. Configure Sonarr to "
-            "re-enable the check:"
-        )
-        for media_name, tmdb_id in unverified:
-            logger.warning(f"   • {media_name} (TMDB: {tmdb_id})")
 
     # Performance summary
     logger.info(f"⏱️  Total processing time: {duration:.1f} seconds")
@@ -675,73 +601,13 @@ def _cleanup_phase(
         except Exception as e:  # noqa: BLE001 - stats are diagnostic only
             logger.debug(f"Could not retrieve cache stats: {e}")
 
-    # Discord notifications
-    from modules.external_services import DiscordNotifier
-
-    discord_notifier = DiscordNotifier()
-
     if context.updated_titles_list and discord_webhook_url_global:
-        logger.info("👤 Sending Discord notifications...")
-        max_titles_per_message = MAX_TITLES_PER_DISCORD_MESSAGE
-        num_titles = len(context.updated_titles_list)
-        rate_limited = False
-        wait_time = None
-
-        if success:
-            header = "Newly processed/updated titles:"
-        else:
-            header = (
-                "⚠️ The Mediux scraper run did not complete successfully "
-                f"({failure_reason or 'unknown error'}). "
-                "Partial results collected before the failure:"
+        try:
+            _send_title_list(
+                discord_webhook_url_global, context.updated_titles_list, success
             )
-
-        for i in range(0, num_titles, max_titles_per_message):
-            chunk = context.updated_titles_list[i : i + max_titles_per_message]
-            display_strings = []
-            for media_name, log_id_str, tmdb_id, media_type in chunk:
-                url = (
-                    MediuxConfig.get_movie_url(tmdb_id)
-                    if media_type == "movie"
-                    else MediuxConfig.get_show_url(tmdb_id)
-                )
-                display_strings.append(f"{media_name} ({log_id_str}) - <{url}>")
-
-            message_content = header + "\n- " + "\n- ".join(display_strings)
-            if (
-                num_titles > max_titles_per_message
-                and i + max_titles_per_message < num_titles
-            ):
-                message_content += (
-                    f"\n...and {num_titles - (i + max_titles_per_message)} more titles."
-                )
-
-            success_sending, wait_time_value = discord_notifier.send_notification(
-                webhook_url=discord_webhook_url_global, message=message_content
-            )
-            if not success_sending:
-                rate_limited = True
-                wait_time = wait_time_value
-                break
-
-        if rate_limited and wait_time:
-            DiscordNotifier.send_rate_limited_message(
-                discord_webhook_url_global, num_titles, wait_time
-            )
-        elif rate_limited:
-            DiscordNotifier.send_rate_limited_message(
-                discord_webhook_url_global, num_titles
-            )
-
-    if truly_fixed_and_updated and discord_webhook_url_global:
-        message_content = (
-            "The following TV shows had their YAML structure automatically fixed "
-            "and may require manual review:\n- " + "\n- ".join(truly_fixed_and_updated)
-        )
-        # One message - rate limiting unlikely
-        discord_notifier.send_notification(
-            webhook_url=discord_webhook_url_global, message=message_content
-        )
+        except Exception as e:  # noqa: BLE001 - a notification must not mask the run
+            logger.error(f"Could not send Discord notifications: {type(e).__name__}")
 
     if success:
         logger.info("🎉 Mediux scraper completed successfully!")
@@ -751,25 +617,84 @@ def _cleanup_phase(
         logger.info("Everything collected before the failure has been written to disk.")
 
 
-def run(
+def _safe_reason(reason: str, settings: dict[str, Any]) -> str:
+    """Strip credentials and URLs from text bound for a notification."""
+    webhook = settings.get("discord_webhook_url_global")
+    secrets = [
+        settings.get(name) for name in ("plex_token", "api_key", "sonarr_api_key")
+    ] + [webhook, urlparse(webhook or "").path.strip("/")]
+    for secret in secrets:
+        if secret:
+            reason = reason.replace(str(secret), "***")
+    # Whole URLs, then the scheme-less "url: /path?query" form of urllib3.
+    reason = re.sub(r"\w+://[^\s'\")]+", "<url>", reason)
+    reason = re.sub(r"(url: )[^\s'\")]+", r"\1<url>", reason)
+    reason = re.sub(r"(?i)((?:token|api_?key)=)[^&\s'\")]+", r"\1***", reason)
+    return " ".join(reason.split())[:MAX_REASON_LENGTH]
+
+
+def _notify_problem(webhook_url: str | None, message: str) -> None:
+    """Send a failure notification without ever raising over the real error."""
+    if not webhook_url:
+        return
+    try:
+        from modules.external_services import DiscordNotifier
+
+        notifier = DiscordNotifier()
+        sent, wait = notifier.send_notification(
+            webhook_url=webhook_url, message=message
+        )
+        if not sent:
+            # The title list just before this can exhaust the rate limit.
+            time.sleep(min(wait or 0, MAX_NOTIFICATION_WAIT))
+            notifier.send_notification(webhook_url=webhook_url, message=message)
+    except Exception as e:  # noqa: BLE001 - a notification must not mask the failure
+        logger.error(f"Could not send the failure notification: {type(e).__name__}")
+
+
+def run(**settings: Any) -> None:
+    """Execute one run and report a failed one on Discord.
+
+    Shutdown signals and Ctrl-C are BaseExceptions and pass through silently.
+
+    Args:
+        **settings: Keyword arguments of :func:`_run`.
+
+    Raises:
+        SystemExit: When the run could not complete. In scheduled (cron) mode
+            the scheduler catches this so a single failed run does not
+            terminate the daemon.
+    """
+    webhook_url = settings.get("discord_webhook_url_global")
+    try:
+        result = _run(**settings)
+    except (Exception, SystemExit) as e:
+        if not (isinstance(e, SystemExit) and e.code in (0, None)):
+            reason = getattr(e, "reason", None) or f"{type(e).__name__}: {e}"
+            _notify_problem(
+                webhook_url,
+                f"❌ Mediux scraper run failed: {_safe_reason(reason, settings)}",
+            )
+        raise
+
+    if result.failed:
+        _notify_problem(
+            webhook_url,
+            f"⚠️ Mediux scraper run finished, but {result.failed} of "
+            f"{result.processed + result.failed} items failed. See the log.",
+        )
+
+
+def _run(
     *,
     api_key,
-    username,
-    password,
-    profile_path,
-    nickname,
     sonarr_api_key,
     sonarr_endpoint,
-    config_path=None,
     output_dir_global=None,
     discord_webhook_url_global=None,
-    headless=True,
     process_all=False,
-    chromedriver_path=None,
-    retry_on_yaml_failure=False,
     preferred_users=None,
     excluded_users=None,
-    disable_season_fix=False,
     remove_paths=None,
     plex_url=None,
     plex_token=None,
@@ -784,13 +709,12 @@ def run(
     memory_check_interval=100,
     namespace_configs=None,
     reset_removed_posters=False,
-):
-    """Main execution function.
+) -> MediaProcessingResult:
+    """Run the four phases.
 
     Raises:
-        SystemExit: When media discovery cannot produce anything to process.
-            In scheduled (cron) mode the scheduler catches this so a single
-            failed run does not terminate the daemon.
+        SystemExit: When media discovery cannot produce anything to process, or
+            processing was aborted.
     """
     context = ScraperContext()
 
@@ -846,86 +770,73 @@ def run(
         sonarr_api_key=sonarr_api_key,
         sonarr_endpoint=sonarr_endpoint,
         process_all=process_all,
-        retry_on_yaml_failure=retry_on_yaml_failure,
         preferred_users=preferred_users,
         excluded_users=excluded_users,
-        disable_season_fix=disable_season_fix,
         remove_paths=remove_paths,
-        mediux_url=mediux_url,
     )
 
-    # Phase 3: browser initialization
-    separator = "=" * 60
-    logger.info(f"\n{separator}\n🌐 BROWSER INITIALIZATION\n{separator}")
-    logger.info("👤 Starting Chrome WebDriver...")
-    from modules.scraper import MediuxLoginManager, WebDriverManager
-
-    webdriver_manager = WebDriverManager(config_path)
+    # A direct URL covers one title, so it must neither trust nor replace the
+    # records of the whole library.
+    state_path = None
+    if not (disable_cache or mediux_url):
+        state_path = cache_manager.get_cache_file_path(
+            FileSystemConstants.SYNC_STATE_FILENAME
+        )
+    context.mediux = MediuxClient()
+    context.state = SyncState(state_path)
+    context.state.load(context.mediux, process_all)
 
     run_succeeded = False
+    interrupted = False
     failure_reason: str | None = None
 
     try:
-        webdriver_manager.init_driver(
-            headless=headless,
-            profile_path=profile_path,
-            chromedriver_path=chromedriver_path,
-        )
-        login_manager = MediuxLoginManager(webdriver_manager)
-        login_manager.login(username=username, password=password, nickname=nickname)
-        logger.info("✅ Successfully logged into Mediux")
-
-        # Phase 4: media processing
+        # Phase 3: media processing
         processing_result = _process_media_phase(
             media_ids_to_process=media_ids_to_process,
             folder_map_for_media=folder_map_for_media,
             config=config,
             context=context,
-            webdriver_manager=webdriver_manager,
-            login_manager=login_manager,
-            headless=headless,
-            profile_path=profile_path,
-            chromedriver_path=chromedriver_path,
-            username=username,
-            password=password,
-            nickname=nickname,
         )
         run_succeeded = processing_result.succeeded
         if not run_succeeded:
-            failure_reason = processing_result.abort_reason or (
-                "media processing stopped before the list was finished"
-            )
+            failure_reason = processing_result.abort_reason
         elif processing_result.failed:
-            # The run itself is complete; say how many items were dropped so
-            # the count is not silently lost in the middle of the log.
             logger.warning(
                 f"⚠️  {processing_result.failed} of "
                 f"{processing_result.processed + processing_result.failed} media "
-                "item(s) were skipped after repeated WebDriver failures. "
+                "item(s) failed and will be tried again next run. "
                 "Everything else was processed and written normally."
             )
     except Exception as e:
         failure_reason = f"{type(e).__name__}: {e}"
         raise
+    except BaseException:
+        interrupted = True
+        raise
     finally:
-        # Phase 5: cleanup and summary. Always runs, so nothing already
-        # scraped is lost, but it is told whether the run actually succeeded.
+        # Phase 4: cleanup and summary. Always runs, so nothing already
+        # collected is lost, but it is told whether the run actually succeeded.
         _cleanup_phase(
             context=context,
             cache_manager=cache_manager,
             intelligent_cache_manager=intelligent_cache_manager,
             output_dir_global=output_dir_global,
-            discord_webhook_url_global=discord_webhook_url_global,
+            discord_webhook_url_global=None
+            if interrupted
+            else discord_webhook_url_global,
             media_ids_to_process=media_ids_to_process,
-            webdriver_manager=webdriver_manager,
             duration=time.time() - start_time,
             success=run_succeeded,
             failure_reason=failure_reason,
+            state=context.state,
         )
 
     if not run_succeeded:
-        # The log and the Discord summary already say the run did not complete.
         # Exit non-zero so `echo $?`, a systemd unit or a CI step agrees with
-        # them. In cron mode schedule_run() catches SystemExit, so the daemon
+        # the log. In cron mode schedule_run() catches SystemExit, so the daemon
         # survives and the next occurrence still fires.
-        raise SystemExit(1)
+        error = SystemExit(1)
+        error.reason = failure_reason
+        raise error
+    return processing_result

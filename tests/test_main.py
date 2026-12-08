@@ -13,7 +13,7 @@ from modules.file_manager import FileWriter
 def test_copy_only_mode_skips_credential_validation(tmp_path, monkeypatch, mocker):
     """--copy_only only copies existing local output files and needs no
     Mediux/Plex credentials, so validate_config (which requires api_key,
-    username, password, nickname) must not run for this mode."""
+    api_key and Plex) must not run for this mode."""
     config_file = tmp_path / "config.json"
     config_file.write_text(json.dumps({}))
     output_dir = tmp_path / "out"
@@ -31,6 +31,8 @@ def test_copy_only_mode_skips_credential_validation(tmp_path, monkeypatch, mocke
         ],
     )
 
+    # Real logging setup would append test output to ./scrape-mediux.log.
+    mocker.patch.object(ConfigManager, "setup_logging")
     validate_mock = mocker.patch.object(ConfigManager, "validate_config")
     mocker.patch.object(FileWriter, "_copy_to_output_dir")
 
@@ -51,9 +53,6 @@ def test_one_shot_run_propagates_a_failure_exit_code(tmp_path, monkeypatch, mock
         json.dumps(
             {
                 "api_key": "tmdb-key",
-                "username": "user",
-                "password": "pass",
-                "nickname": "nick",
             }
         )
     )
@@ -92,9 +91,6 @@ def test_one_shot_run_exits_zero_on_success(tmp_path, monkeypatch, mocker):
         json.dumps(
             {
                 "api_key": "tmdb-key",
-                "username": "user",
-                "password": "pass",
-                "nickname": "nick",
             }
         )
     )
@@ -125,8 +121,7 @@ def test_one_shot_run_installs_shutdown_handlers(mocker):
     """
     A one-shot (non-cron) run had no signal handling, so SIGTERM killed the
     process outright: run()'s finally never executed, nothing reached
-    out/kometa, and chromedriver was orphaned holding the profile's
-    SingletonLock, breaking the next launch. Observed live on 2026-08-25.
+    out/kometa. Observed live on 2026-08-25.
     """
     import main as main_module
 
@@ -150,22 +145,13 @@ def _settings_without_cron():
     """Minimal settings for a one-shot run."""
     keys = [
         "api_key",
-        "username",
-        "password",
-        "profile_path",
-        "nickname",
         "sonarr_api_key",
         "sonarr_endpoint",
-        "config_path",
         "output_dir",
-        "headless",
         "process_all",
-        "chromedriver_path",
         "reset_removed_posters",
-        "retry_on_yaml_failure",
         "preferred_users",
         "excluded_users",
-        "disable_season_fix",
         "remove_paths",
     ]
     settings = dict.fromkeys(keys, "x")
