@@ -376,6 +376,10 @@ run, otherwise Docker will create a directory in its place.
 
 ---
 
+## Upgrading from the browser version
+
+Existing Kometa files link to `api.mediux.pro`, where many images no longer load. The first run rewrites those links to the original files on `img.mediux.io`. This takes about a second per title (around 15 minutes for 1,200 titles), continues on the next run if interrupted, and drops images MediUX has deleted. Kometa then uploads the rewritten images again, so expect its next run to take longer.
+
 ## Legacy
 
 The previous browser-based version, which logs into the Mediux website, is on the `legacy` branch (Docker tag `legacy`).
