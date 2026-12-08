@@ -151,6 +151,7 @@ def _settings_without_cron():
         "process_all",
         "reset_removed_posters",
         "preferred_users",
+        "keep_current_set",
         "excluded_users",
         "remove_paths",
     ]

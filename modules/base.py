@@ -280,6 +280,7 @@ class MediaProcessingConfig:
         sonarr_endpoint: str | None = None,
         process_all: bool = False,
         preferred_users: list | None = None,
+        keep_current_set: bool = False,
         excluded_users: list | None = None,
         remove_paths: list | None = None,
     ):
@@ -291,6 +292,7 @@ class MediaProcessingConfig:
             sonarr_endpoint: Sonarr endpoint URL (optional)
             process_all: Whether to process all items regardless of existing YAML
             preferred_users: List of preferred user names
+            keep_current_set: Stay on a title's set instead of following popularity
             excluded_users: List of excluded user names
             remove_paths: List of YAML paths to remove during filtering
         """
@@ -299,6 +301,7 @@ class MediaProcessingConfig:
         self.sonarr_endpoint = sonarr_endpoint
         self.process_all = process_all
         self.preferred_users = preferred_users or []
+        self.keep_current_set = keep_current_set
         self.excluded_users = excluded_users or []
         self.remove_paths = remove_paths or []
         self.logger = logging.getLogger(self.__class__.__module__)

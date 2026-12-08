@@ -357,3 +357,13 @@ def test_big_title_card_set_does_not_beat_a_better_liked_poster_set() -> None:
     ranked = rank_sets([("show-set", cards), ("show-set", posters)], [], [])
 
     assert _ids(ranked) == [12456, 20282]
+
+
+def test_current_set_beats_popularity_but_not_a_preferred_user() -> None:
+    popular = {"id": 1, "creator": {"username": "star"}, "downloadAverage": 900}
+    current = {"id": 2, "creator": {"username": "mine"}, "downloadAverage": 1}
+    candidates = [("show-set", popular), ("show-set", current)]
+
+    assert _ids(rank_sets(candidates, [], [])) == [1, 2]
+    assert _ids(rank_sets(candidates, [], [], current_set=2)) == [2, 1]
+    assert _ids(rank_sets(candidates, ["star"], [], current_set=2)) == [1, 2]

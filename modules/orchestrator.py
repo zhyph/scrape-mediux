@@ -709,6 +709,7 @@ def _run(
     memory_check_interval=100,
     namespace_configs=None,
     reset_removed_posters=False,
+    keep_current_set=False,
 ) -> MediaProcessingResult:
     """Run the four phases.
 
@@ -773,6 +774,7 @@ def _run(
         preferred_users=preferred_users,
         excluded_users=excluded_users,
         remove_paths=remove_paths,
+        keep_current_set=keep_current_set,
     )
 
     # A direct URL covers one title, so it must neither trust nor replace the

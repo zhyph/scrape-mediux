@@ -1,5 +1,6 @@
 """Whole runs against a fake API and fake Plex discovery, writing real YAML."""
 
+import copy
 import json
 from datetime import UTC, datetime
 
@@ -423,3 +424,40 @@ def test_a_failing_notification_does_not_mask_the_error(world, mocker):
 
     with pytest.raises(PermissionError):
         world.run()
+
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_keep_current_set_decides_whether_an_entry_follows_popularity(world, keep):
+    world.run()
+    poster = world.metadata("movies")[12244]["url_poster"]
+    image = poster.rsplit("/", 1)[-1].split(".")[0]
+    newer = copy.deepcopy(world.routes["/movie-set/33055"])
+    newer["data"]["id"] = 999
+    newer["data"]["movie"]["poster"] = {"id": "newer-image", "extension": "jpg"}
+    world.routes["/movie-set/999"] = newer
+    world.routes["/movies/12244/sets"] = {
+        "data": [summary(33055, "Wikid82", 8), summary(999, "star", 900)]
+    }
+    world.routes[f"/assets/{image}"] = {"data": {"set": {"id": 33055}}}
+
+    world.run(process_all=True, keep_current_set=keep)
+
+    assert ("newer-image" in world.metadata("movies")[12244]["url_poster"]) != keep
+
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_keep_current_set_leaves_existing_collection_siblings(world, keep):
+    world.run()
+    path = world.root / "kometa" / "movies_data.yml"
+    data = yaml_parser.load(path.read_text())
+    data["metadata"][170]["url_poster"] = "https://example.invalid/hand-picked.jpg"
+    del data["metadata"][1562]
+    with path.open("w") as handle:
+        yaml_parser.dump(data, handle)
+    world.items = [i for i in world.items if i[0] == "1562"]
+
+    world.run(keep_current_set=keep)
+
+    sibling = world.metadata("movies")[170]["url_poster"]
+    assert ("hand-picked" in sibling) == keep
+    assert 1562 in world.metadata("movies")

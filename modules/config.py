@@ -601,6 +601,11 @@ class ConfigManager:
             help="Process all items regardless of existing data",
         )
         parser.add_argument(
+            "--keep_current_set",
+            action=argparse.BooleanOptionalAction,
+            help="Keep each title on its current set instead of following popularity",
+        )
+        parser.add_argument(
             "--reset_removed_posters",
             action=argparse.BooleanOptionalAction,
             help="Replace MediUX removed-poster notices in Plex (changes posters)",
@@ -820,6 +825,14 @@ class ConfigManager:
                 arg_val=args.process_all,
                 env_var_name="PROCESS_ALL",
                 config_key="process_all",
+                file_config=file_config,
+                default_val=False,
+                is_bool=True,
+            ),
+            "keep_current_set": self._resolve_config_value(
+                arg_val=args.keep_current_set,
+                env_var_name="KEEP_CURRENT_SET",
+                config_key="keep_current_set",
                 file_config=file_config,
                 default_val=False,
                 is_bool=True,

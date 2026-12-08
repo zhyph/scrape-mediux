@@ -161,8 +161,9 @@ def rank_sets(
     candidates: Iterable[tuple[str, dict[str, Any]]],
     preferred_users: Iterable[str],
     excluded_users: Iterable[str],
+    current_set: int | None = None,
 ) -> list[tuple[str, dict[str, Any]]]:
-    """Order (route, summary) pairs: preferred users, popularity, then newest.
+    """Order (route, summary) pairs: preferred users, current set, popularity, newest.
 
     Popularity is downloads per image. The set total grows with the number of
     images, so a title card set would beat any poster set and the entry would
@@ -174,12 +175,13 @@ def rank_sets(
     def username(item: tuple[str, dict[str, Any]]) -> str:
         return ((item[1].get("creator") or {}).get("username") or "").casefold()
 
-    def score(item: tuple[str, dict[str, Any]]) -> tuple[int, int, int, str]:
+    def score(item: tuple[str, dict[str, Any]]) -> tuple[int, bool, int, int, str]:
         name = username(item)
         place = preferred.index(name) if name in preferred else len(preferred)
         summary = item[1]
         return (
             -place,
+            current_set is not None and summary.get("id") == current_set,
             summary.get("downloadAverage") or 0,
             summary.get("downloadCount") or 0,
             summary.get("updatedAt") or "",
@@ -266,6 +268,16 @@ def _render(entries: list[tuple[str, str, dict[str, Any]]]) -> str:
     return stream.getvalue()
 
 
+def _set_of(client: MediuxClient, image_ids: Iterable[str]) -> int | None:
+    """The set the images already in use came from."""
+    # A replaced image gets a new id, so try more than one before giving up.
+    for image_id in list(image_ids)[:3]:
+        body = client.get(f"/assets/{image_id}")
+        if body and (found := body["data"].get("set")):
+            return found["id"]
+    return None
+
+
 def fetch_title(
     client: MediuxClient,
     media_type: str,
@@ -273,6 +285,8 @@ def fetch_title(
     tvdb_id: str | None = None,
     preferred_users: Iterable[str] = (),
     excluded_users: Iterable[str] = (),
+    current_images: Iterable[str] = (),
+    keep_keys: Iterable[str] = (),
 ) -> TitleArtwork:
     """Pick the best set for a title and render it.
 
@@ -283,6 +297,8 @@ def fetch_title(
         tvdb_id: TVDB id of a show, when already known.
         preferred_users: Creators to prefer, in order.
         excluded_users: Creators to ignore.
+        current_images: Image ids the title uses now; their set stays chosen.
+        keep_keys: YAML keys a collection set must not overwrite.
 
     Raises:
         MediuxAPIError: When MediUX could not be queried.
@@ -312,12 +328,17 @@ def fetch_title(
         listing = client.get(f"/{family}/{entity_id}/sets")
         candidates += [(route, item) for item in (listing or {}).get("data", [])]
 
-    for route, summary in rank_sets(candidates, preferred_users, excluded_users):
+    current_set = _set_of(client, current_images)
+    ranked = rank_sets(candidates, preferred_users, excluded_users, current_set)
+    for route, summary in ranked:
         detail = client.get(f"/{route}/{summary['id']}")
         if detail is None:
             continue
         entries = _entries(route, detail["data"], title["id"], tmdb_id, key)
         if entries:
+            # The requested title is first and is always written.
+            kept = set(keep_keys)
+            entries = entries[:1] + [e for e in entries[1:] if e[0] not in kept]
             return TitleArtwork(_render(entries), ids, key)
 
     return TitleArtwork(None, ids, key)

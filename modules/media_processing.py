@@ -6,6 +6,7 @@ including fetching artwork, data comparison, and result management.
 """
 
 import logging
+import re
 from io import StringIO
 from typing import Any, ClassVar
 
@@ -665,6 +666,17 @@ def process_single_media_item(
         logger.info(f"{'=' * 60}\n")
         return False
 
+    current_images: list[str] = []
+    keep_keys: set[str] = set()
+    if config.keep_current_set:
+        current_images = re.findall(
+            r"mediux\.(?:pro|io)/assets/(?:\w+/)?([0-9a-f-]{36})",
+            str(old_yaml_content),
+        )
+        for library in folder_map_for_media.get(media_id_from_folder, []):
+            name = library[0] if isinstance(library, tuple) else library
+            keep_keys.update(folder_bulk_data.get(name, {}).get("metadata", {}))
+
     artwork = fetch_title(
         context.mediux,
         media_type,
@@ -672,6 +684,8 @@ def process_single_media_item(
         tvdb_id=tvdb_id_for_tv,
         preferred_users=config.preferred_users,
         excluded_users=config.excluded_users,
+        current_images=current_images,
+        keep_keys=keep_keys,
     )
 
     if artwork.text is None:

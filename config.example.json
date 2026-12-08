@@ -11,6 +11,7 @@
   "reset_removed_posters": false,
   "TZ": "Etc/UTC",
   "preferred_users": [],
+  "keep_current_set": false,
   "excluded_users": [],
   "discord_webhook_url": "",
   "remove_paths": [],

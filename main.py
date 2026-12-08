@@ -181,6 +181,7 @@ def main():
             "process_all": app_settings["process_all"],
             "reset_removed_posters": app_settings["reset_removed_posters"],
             "preferred_users": app_settings["preferred_users"],
+            "keep_current_set": app_settings["keep_current_set"],
             "excluded_users": app_settings["excluded_users"],
             "remove_paths": app_settings["remove_paths"],
             "plex_url": app_settings.get("plex_url"),

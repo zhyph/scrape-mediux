@@ -139,6 +139,7 @@ Edit `config.json` with your Plex and TMDB keys and your preferences. Full schem
   "reset_removed_posters": false,
   "TZ": "Etc/UTC",
   "preferred_users": ["User1", "User2"],
+  "keep_current_set": false,
   "excluded_users": ["UserToIgnore"],
   "discord_webhook_url": "https://discord.com/api/webhooks/...",
   "remove_paths": [],
@@ -192,6 +193,7 @@ Edit `config.json` with your Plex and TMDB keys and your preferences. Full schem
 | `process_all` | `false` | Fetch every item again, including those already in YAML or unchanged |
 | `reset_removed_posters` | `false` | Before each run, switch any movie, show or season showing the MediUX "removed" notice back to a Plex poster, and fetch that title again |
 | `preferred_users` | `[]` | Mediux usernames to prefer (case-insensitive, checked in order) |
+| `keep_current_set` | `false` | Keep each title on the set its images came from, and leave existing collection siblings alone. Off: use the most popular set (downloads per image). `preferred_users` wins either way |
 | `excluded_users` | `[]` | Mediux usernames to skip entirely (case-insensitive) |
 | `discord_webhook_url` | — | Discord webhook URL for updated titles and failed runs |
 | `disable_ssl_verification` | `false` | Skip HTTPS certificate checks. Use only for local setups |
@@ -284,6 +286,7 @@ All arguments override their `config.json` counterparts. Only `--config_path` is
 | `--process_all` | Re-process all items |
 | `--reset_removed_posters` | Replace MediUX removed-poster notices in Plex |
 | `--preferred_users` | Preferred Mediux usernames |
+| `--keep_current_set` | Keep each title on its current set |
 | `--excluded_users` | Excluded Mediux usernames |
 | `--discord_webhook_url` | Discord webhook URL |
 | `--copy_only` | Only copy files to `output_dir`, skip fetching |
