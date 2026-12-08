@@ -3,38 +3,210 @@ Orchestrator module for Mediux Scraper.
 
 This module coordinates the main execution flow of the Mediux scraper,
 including setup, media processing, and cleanup.
+
+The run is split into four phases, in this order:
+
+1. Setup and configuration (:func:`_setup_phase`)
+2. Media discovery (:func:`_discover_media_phase`)
+3. Media processing (:func:`_process_media_phase`)
+4. Cleanup and summary (:func:`_cleanup_phase`)
+
+:func:`run` wraps them so every failed run sends one Discord message.
 """
 
 import logging
 import os
+import re
 import sys
 import time
-from typing import Tuple
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import urlparse
 
-from selenium.common.exceptions import TimeoutException
 from tqdm import tqdm
 from tqdm.contrib.logging import logging_redirect_tqdm
-from urllib3.exceptions import ReadTimeoutError
 
-from modules.intelligent_cache import (
-    set_global_cache_manager,
-    create_cache_manager_from_config,
+from modules.base import (
+    FileSystemConstants,
+    MediuxConfig,
+    ScraperContext,
+    _exit_with_error,
+    safe_library_name,
 )
-from modules.base import ScraperContext, FileSystemConstants, MediuxConfig, _exit_with_error
-
-# Detect if running in an interactive terminal for progress bar control
-is_interactive = sys.stdout.isatty() and sys.stderr.isatty()
-
+from modules.intelligent_cache import (
+    CacheManager,
+    create_cache_manager_from_config,
+    set_global_cache_manager,
+)
+from modules.mediux_api import MediuxClient
+from modules.sync_state import SyncState
 
 logger = logging.getLogger(__name__)
 
+# Failed items in a row, with no successful query in between, before the rest of
+# the batch is skipped.
+MAX_CONSECUTIVE_FAILURES = 3
 
-def parse_mediux_url(mediux_url: str) -> Tuple[str, str, str, str]:
+# Longest failure reason quoted in a notification.
+MAX_REASON_LENGTH = 300
+
+# Longest wait before resending a rate-limited failure notification.
+MAX_NOTIFICATION_WAIT = 60
+
+# Maximum number of updated titles listed in a single Discord message.
+MAX_TITLES_PER_DISCORD_MESSAGE = 15
+
+
+def _is_interactive() -> bool:
+    """Return True when both stdout and stderr are attached to a terminal.
+
+    Evaluated on every call rather than once at import time, so a stream that
+    is redirected after this module is imported (a test harness, a wrapper that
+    captures output, a service manager) is still honoured by the progress bar.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        isatty = getattr(stream, "isatty", None)
+        if not callable(isatty):
+            return False
+        try:
+            if not isatty():
+                return False
+        except ValueError:
+            # Stream already closed.
+            return False
+    return True
+
+
+@dataclass
+class MediaProcessingResult:
+    """Outcome of the media processing phase.
+
+    Attributes:
+        processed: Items that completed without an error.
+        failed: Items that were given up on. Individual failures do not make
+            the run a failure: the remaining items are still processed and
+            written, so they are reported as a count instead.
+        aborted: True when the remaining items were skipped deliberately.
+        abort_reason: Human-readable reason, set when the phase was aborted.
+    """
+
+    processed: int = 0
+    failed: int = 0
+    aborted: bool = False
+    abort_reason: str | None = None
+
+    @property
+    def succeeded(self) -> bool:
+        """True unless the phase gave up and left items unprocessed.
+
+        A run that skipped a handful of items but walked the whole list is a
+        complete run, not a failed one - flagging it as failed would label a
+        1999-of-2000 run an error.
+        """
+        return not self.aborted
+
+
+class _DisabledCacheManager(CacheManager):
+    """Cache manager that never stores or returns anything.
+
+    ``--disable_cache`` is documented as "fresh start every run". A plain
+    CacheManager with ``disable_cache=True`` only skips loading and saving the
+    cache file, so a lookup made early in a run was still served from memory
+    later in that same run. This subclass makes the flag mean what it says:
+    every read is a miss and every write is a no-op.
+    """
+
+    def get_tmdb_id(
+        self, media_id: str, external_source: str
+    ) -> tuple[str, str] | None:
+        """Always report a cache miss."""
+        return None
+
+    def set_tmdb_id(
+        self, media_id: str, external_source: str, tmdb_id: str, media_type: str
+    ) -> None:
+        """Discard the value instead of caching it."""
+
+    def set_tmdb_id_not_found(self, media_id: str, external_source: str) -> None:
+        """Discard the negative lookup instead of caching it."""
+
+    def get_sonarr_status(
+        self, media_name: str, tmdb_id: str | None
+    ) -> tuple[str, bool] | None:
+        """Always report a cache miss."""
+        return None
+
+    def set_sonarr_status(
+        self,
+        media_name: str,
+        tmdb_id: str | None,
+        tvdb_id: str | None,
+        ended: bool | None,
+    ) -> None:
+        """Discard the value instead of caching it."""
+
+    def get_tvdb_id_for_tmdb(self, tmdb_id: str) -> tuple[str | None] | None:
+        """Always report a cache miss."""
+        return None
+
+    def set_tvdb_id_for_tmdb(self, tmdb_id: str, tvdb_id: str | None) -> None:
+        """Discard the value instead of caching it."""
+
+    def load_cache(self) -> None:
+        """Never load a cache file."""
+
+    def get_cache_stats(self) -> dict[str, Any]:
+        """Report no statistics, since nothing is cached."""
+        return {}
+
+
+def _build_cache_manager(
+    *,
+    disable_cache: bool,
+    clear_cache: bool,
+    cache_dir: str,
+    max_cache_size: int,
+    default_cache_ttl: int,
+    max_cache_memory_mb: float,
+    memory_check_interval: int,
+    namespace_configs: dict | None,
+) -> CacheManager:
+    """Build the cache manager used for this run.
+
+    Returns:
+        A :class:`_DisabledCacheManager` when caching is disabled, otherwise a
+        normally configured CacheManager.
+    """
+    if disable_cache:
+        return _DisabledCacheManager(
+            default_max_size=max_cache_size,
+            default_ttl=default_cache_ttl,
+            max_memory_mb=max_cache_memory_mb,
+            memory_check_interval=memory_check_interval,
+            namespace_configs=namespace_configs,
+            disable_cache=True,
+            clear_cache=clear_cache,
+            cache_dir=cache_dir,
+        )
+
+    return create_cache_manager_from_config(
+        disable_cache=False,
+        clear_cache=clear_cache,
+        cache_dir=cache_dir,
+        max_cache_size=max_cache_size,
+        default_cache_ttl=default_cache_ttl,
+        max_cache_memory_mb=max_cache_memory_mb,
+        memory_check_interval=memory_check_interval,
+        namespace_configs=namespace_configs,
+    )
+
+
+def parse_mediux_url(mediux_url: str) -> tuple[str, str, str, str]:
     """
     Parse a Mediux URL and extract media information.
 
     Args:
-        mediux_url: Mediux URL in format https://mediux.pro/shows|movies/id
+        mediux_url: Mediux URL in format https://mediux.io/shows|movies/id
 
     Returns:
         Tuple of (media_id, media_name, source, media_type) or raises ValueError
@@ -42,25 +214,20 @@ def parse_mediux_url(mediux_url: str) -> Tuple[str, str, str, str]:
     Raises:
         ValueError: If URL format is invalid
     """
-    from urllib.parse import urlparse
-
     parsed_url = urlparse(mediux_url)
     path_parts = parsed_url.path.strip("/").split("/")
 
     # Mediux URL structure: /shows|movies/id
-    if len(path_parts) != 2:
+    if len(path_parts) != 2 or path_parts[0].lower() not in ("movies", "shows", "tv"):
         raise ValueError(
-            f"Invalid Mediux URL format: {mediux_url}. Expected: https://mediux.pro/movies/12345 or https://mediux.pro/shows/67890"
+            f"Invalid Mediux URL format: {mediux_url}. Expected: https://mediux.io/movies/12345 or https://mediux.io/shows/67890"
         )
 
     media_type_from_url = path_parts[0]
     media_id = path_parts[1]
 
     # Map to standardized media type
-    if "tv" in media_type_from_url.lower() or "show" in media_type_from_url.lower():
-        media_type = "tv"
-    else:
-        media_type = "movie"
+    media_type = "movie" if media_type_from_url.lower() == "movies" else "tv"
 
     # Use placeholder title - will be resolved during processing
     media_name = f"Mediux {media_type.title()} ID {media_id}"
@@ -72,37 +239,45 @@ def _setup_phase(context, cache_manager, plex_libraries):
     """Phase 1: Create output dirs, init cache, load Plex library bulk data.
 
     Returns:
-        The active intelligent_cache_manager (real or dummy).
+        The active intelligent cache manager. When caching is disabled this is
+        the disabled cache manager itself, so reads and writes are no-ops
+        rather than merely unsaved.
     """
     separator = "=" * 60
     logger.info(f"\n{separator}\n🔧 SETUP & CONFIGURATION\n{separator}")
 
-    # Ensure output directories exist
-    for dir_path in [FileSystemConstants.OUTPUT_DIR_DEFAULT, FileSystemConstants.KOMETA_DIR]:
-        if not os.path.exists(dir_path):
+    # Ensure the directories this run writes to exist. cache_dir is included so
+    # a user-supplied --cache_dir outside ./out is created before the cache is
+    # written into it. The YAML output paths stay on the shared
+    # FileSystemConstants values because file_manager reads and writes them
+    # from there; moving only one side would split reads from writes.
+    for dir_path in (
+        FileSystemConstants.OUTPUT_DIR_DEFAULT,
+        FileSystemConstants.KOMETA_DIR,
+        cache_manager.cache_dir,
+    ):
+        if dir_path and not os.path.exists(dir_path):
             os.makedirs(dir_path, exist_ok=True)
             logger.debug(f"Created directory: {dir_path}")
 
     # Handle optional cache clearing
     if cache_manager.clear_cache_on_startup:
         logger.info("🧹 Clearing existing cache files...")
-        cache_file = cache_manager.get_cache_file_path(
-            FileSystemConstants.INTELLIGENT_CACHE_FILENAME
-        )
-        if os.path.exists(cache_file):
-            os.remove(cache_file)
-            logger.info(f"✅ Removed cache file: {cache_file}")
+        for filename in (
+            FileSystemConstants.INTELLIGENT_CACHE_FILENAME,
+            FileSystemConstants.SYNC_STATE_FILENAME,
+        ):
+            cache_file = cache_manager.get_cache_file_path(filename)
+            if os.path.exists(cache_file):
+                os.remove(cache_file)
+                logger.info(f"✅ Removed cache file: {cache_file}")
 
-    # Load (or stub) the intelligent cache
+    # Load (or bypass) the intelligent cache
     if cache_manager.disable_cache:
-        logger.info("🚫 Cache loading and saving disabled - fresh start each time")
-
-        class _DummyCacheManager:
-            def get_cache_stats(self):
-                """Returns empty stats when caching is disabled."""
-                return {}
-
-        intelligent_cache_manager = _DummyCacheManager()
+        logger.info(
+            "🚫 Caching disabled - nothing is loaded, reused, or saved for this run"
+        )
+        intelligent_cache_manager = cache_manager
     else:
         logger.info("👤 Loading intelligent cache...")
         from modules.intelligent_cache import get_cache_manager
@@ -112,13 +287,11 @@ def _setup_phase(context, cache_manager, plex_libraries):
 
     # Pre-load existing YAML data for each configured Plex library
     if plex_libraries:
-        import re
-
         logger.log(25, f"Loading {len(plex_libraries)} Plex libraries...")
         from modules.file_manager import BulkDataManager
 
         for lib_name in plex_libraries:
-            safe_lib = re.sub(r"[^\w\-]", "_", lib_name.lower())
+            safe_lib = safe_library_name(lib_name)
             context.folder_bulk_data[lib_name] = BulkDataManager().load_bulk_data(
                 bulk_data_file=(
                     f"{FileSystemConstants.KOMETA_DIR}/{safe_lib}"
@@ -148,7 +321,6 @@ def _discover_media_phase(mediux_url, plex_url, plex_token, plex_libraries):
         media_ids_to_process = [(media_id, title, source, media_type)]
         folder_map_for_media = {media_id: [("Direct URL", media_type)]}
         logger.info(f"📋 Created media item: ID={media_id}, Type={media_type}")
-        logger.info(f"📋 Will navigate directly to: {mediux_url}")
         return media_ids_to_process, folder_map_for_media
 
     logger.info("👤 Scanning for media IDs...")
@@ -162,17 +334,27 @@ def _discover_media_phase(mediux_url, plex_url, plex_token, plex_libraries):
         )
     except ValueError as e:
         _exit_with_error(f"Configuration error: {e}", logger)
-    except Exception as e:
-        logger.error(f"Failed to retrieve media IDs: {e}")
-        logger.info("Please check your Plex configuration and try again.")
-        _exit_with_error("", code=1)
+    except Exception as e:  # noqa: BLE001 - any discovery failure is fatal for this run
+        # Media discovery raised: this is a failure to talk to Plex, not an
+        # empty library, and the message below must not be confused with the
+        # "Plex returned zero items" case handled after this block.
+        _exit_with_error(
+            f"Media discovery failed while querying Plex ({type(e).__name__}: {e}). "
+            "Check that 'plex_url' and 'plex_token' are correct and that the "
+            "Plex server is reachable.",
+            logger,
+            code=1,
+        )
 
     if not media_ids_to_process:
-        logger.info(
-            "Ensure 'plex_url', 'plex_token', and 'plex_libraries' are correctly configured."
-        )
+        # Discovery succeeded but matched nothing. Either the configured
+        # libraries are empty, or no library was configured at all.
         _exit_with_error(
-            "No media items found. Please check your Plex configuration.", logger
+            "Plex returned zero media items for the configured libraries "
+            f"({', '.join(plex_libraries) if plex_libraries else 'none configured'}). "
+            "Ensure 'plex_url', 'plex_token', and 'plex_libraries' are correct "
+            "and that the libraries contain media.",
+            logger,
         )
 
     logger.info(f"✅ Found {len(media_ids_to_process)} media items to process")
@@ -184,21 +366,23 @@ def _process_media_phase(
     folder_map_for_media,
     config,
     context,
-    webdriver_manager,
-    login_manager,
-    headless,
-    profile_path,
-    chromedriver_path,
-    username,
-    password,
-    nickname,
-):
-    """Phase 4: Iterate over media items with timeout recovery."""
+) -> MediaProcessingResult:
+    """Phase 3: Iterate over media items.
+
+    A failing item is logged, counted and left for the next run. After
+    MAX_CONSECUTIVE_FAILURES in a row the rest of the batch is skipped.
+
+    Returns:
+        A :class:`MediaProcessingResult` describing what happened.
+    """
     separator = "=" * 60
     logger.info(f"\n{separator}\n⚙️  MEDIA PROCESSING\n{separator}")
     logger.info(f"👤 Processing {len(media_ids_to_process)} media items...")
 
     from modules.media_processing import process_single_media_item
+
+    result = MediaProcessingResult()
+    consecutive_failures = 0
 
     with logging_redirect_tqdm():
         for (
@@ -209,10 +393,10 @@ def _process_media_phase(
         ) in tqdm(
             media_ids_to_process,
             desc="Processing media",
-            disable=not is_interactive,
+            disable=not _is_interactive(),
         ):
             try:
-                process_single_media_item(
+                queried = process_single_media_item(
                     media_id_from_folder=media_id_from_folder,
                     media_name=media_name,
                     external_source_type=external_source_type,
@@ -221,21 +405,96 @@ def _process_media_phase(
                     media_type_from_plex=media_type_from_plex,
                     context=context,
                 )
-            except (ReadTimeoutError, TimeoutException):
+            except Exception as e:  # noqa: BLE001 - one title must not stop the batch
                 logger.error(
-                    "A timeout error occurred. Re-initializing WebDriver and logging in again."
+                    f"Failed to process '{media_name}': {type(e).__name__}: {e}"
                 )
-                webdriver_manager.safe_quit_driver()
-                webdriver_manager.init_driver(
-                    headless=headless,
-                    profile_path=profile_path,
-                    chromedriver_path=chromedriver_path,
-                )
-                login_manager.login(
-                    username=username,
-                    password=password,
-                    nickname=nickname,
-                )
+                result.failed += 1
+                consecutive_failures += 1
+                if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                    result.aborted = True
+                    result.abort_reason = (
+                        f"{consecutive_failures} consecutive items failed, last "
+                        f"with {type(e).__name__}: {e}"
+                    )
+                    logger.error(
+                        f"❌ Aborting media processing: {result.abort_reason}."
+                    )
+                    break
+            else:
+                result.processed += 1
+                # A skipped item says nothing about whether MediUX is reachable.
+                if queried:
+                    consecutive_failures = 0
+
+    return result
+
+
+def _reset_removed_posters_phase(plex_url, plex_token, plex_libraries) -> None:
+    """Swap MediUX removed-poster notices out of Plex before YAML is loaded."""
+    from modules.external_services import PlexClient
+    from modules.file_manager import FileWriter
+
+    logger.info("🖼️  Checking Plex for removed-poster notices...")
+    try:
+        affected = PlexClient(plex_url, plex_token).reset_removed_posters(
+            plex_libraries
+        )
+        for lib_name, keys in affected.items():
+            FileWriter().prune_entries(lib_name, keys)
+    except Exception as e:  # noqa: BLE001 - an optional repair must not stop the run
+        logger.error(f"❌ Removed-poster check failed: {e}")
+
+
+def _send_title_list(webhook_url: str, titles: list, success: bool) -> None:
+    """Report the updated titles, in chunks Discord accepts."""
+    from modules.external_services import DiscordNotifier
+
+    discord_notifier = DiscordNotifier()
+    logger.info("👤 Sending Discord notifications...")
+    max_titles_per_message = MAX_TITLES_PER_DISCORD_MESSAGE
+    num_titles = len(titles)
+    rate_limited = False
+    wait_time = None
+
+    header = (
+        "Newly processed/updated titles:"
+        if success
+        else "Titles updated before the run stopped:"
+    )
+
+    for i in range(0, num_titles, max_titles_per_message):
+        chunk = titles[i : i + max_titles_per_message]
+        display_strings = []
+        for media_name, log_id_str, tmdb_id, media_type in chunk:
+            url = (
+                MediuxConfig.get_movie_url(tmdb_id)
+                if media_type == "movie"
+                else MediuxConfig.get_show_url(tmdb_id)
+            )
+            display_strings.append(f"{media_name} ({log_id_str}) - <{url}>")
+
+        message_content = header + "\n- " + "\n- ".join(display_strings)
+        if (
+            num_titles > max_titles_per_message
+            and i + max_titles_per_message < num_titles
+        ):
+            message_content += (
+                f"\n...and {num_titles - (i + max_titles_per_message)} more titles."
+            )
+
+        success_sending, wait_time_value = discord_notifier.send_notification(
+            webhook_url=webhook_url, message=message_content
+        )
+        if not success_sending:
+            rate_limited = True
+            wait_time = wait_time_value
+            break
+
+    if rate_limited and wait_time:
+        DiscordNotifier.send_rate_limited_message(webhook_url, num_titles, wait_time)
+    elif rate_limited:
+        DiscordNotifier.send_rate_limited_message(webhook_url, num_titles)
 
 
 def _cleanup_phase(
@@ -245,10 +504,24 @@ def _cleanup_phase(
     output_dir_global,
     discord_webhook_url_global,
     media_ids_to_process,
-    webdriver_manager,
     duration,
+    success: bool = True,
+    failure_reason: str | None = None,
+    state: SyncState | None = None,
 ):
-    """Phase 5: Save cache, write output files, log summary, send Discord notifications."""
+    """Phase 4: Save cache, write output files, log summary, send notifications.
+
+    This runs on both the success and the failure path, because data already
+    collected must not be thrown away when a later step fails. What it must not
+    do on the failure path is claim the run succeeded or advance the sync
+    state. The failure notification itself is sent by :func:`run`.
+
+    Args:
+        success: Whether the run completed without a fatal problem.
+        failure_reason: Short description of what went wrong, used in the
+            closing banner when ``success`` is False.
+        state: Sync state, saved only after a successful write.
+    """
     separator = "=" * 60
     logger.info(f"\n{separator}\n🧹 CLEANUP & SUMMARY\n{separator}")
 
@@ -260,11 +533,13 @@ def _cleanup_phase(
                 FileSystemConstants.INTELLIGENT_CACHE_FILENAME
             )
             if hasattr(intelligent_cache_manager, "cache"):
-                getattr(intelligent_cache_manager, "cache").save_to_file(filepath)
+                intelligent_cache_manager.cache.save_to_file(filepath)
             else:
-                logger.debug("Dummy cache manager detected - skipping intelligent cache save")
+                logger.debug(
+                    "Cache manager has no store - skipping intelligent cache save"
+                )
             logger.info("✅ Intelligent cache saved successfully.")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - a cache write must not mask the run's outcome
             logger.error(f"❌ Failed to save intelligent cache: {e}")
 
     # Write YAML output files
@@ -276,8 +551,9 @@ def _cleanup_phase(
         output_dir_global=output_dir_global,
     )
 
-    logger.info("👤 Shutting down...")
-    webdriver_manager.safe_quit_driver()
+    # After the YAML, so a failed write leaves the titles to be fetched again.
+    if success and state is not None:
+        state.save()
 
     # Final results summary
     logger.info(f"\n{separator}\n📊 FINAL RESULTS\n{separator}")
@@ -290,25 +566,9 @@ def _cleanup_phase(
                 if media_type == "movie"
                 else MediuxConfig.get_show_url(tmdb_id)
             )
-            print(f"   • {media_name} ({log_id_str}) - {url}")
+            logger.info(f"   • {media_name} ({log_id_str}) - {url}")
     else:
         logger.info("📋 No titles were updated - all content was up to date")
-
-    # Titles that were both fixed and updated
-    truly_fixed_and_updated = []
-    updated_displays = {
-        f"{name} ({id_str})"
-        for name, id_str, _, _ in context.updated_titles_list
-    }
-    for fixed_name, fixed_id_str, _, _ in context.fixed_titles_list:
-        display = f"{fixed_name} ({fixed_id_str})"
-        if display in updated_displays:
-            truly_fixed_and_updated.append(display)
-
-    if truly_fixed_and_updated:
-        logger.info(f"🔧 {len(truly_fixed_and_updated)} titles had YAML structure fixed:")
-        for title in truly_fixed_and_updated:
-            print(f"   • {title}")
 
     # Performance summary
     logger.info(f"⏱️  Total processing time: {duration:.1f} seconds")
@@ -317,7 +577,9 @@ def _cleanup_phase(
         logger.info(f"📈 Average time per item: {avg_time:.1f} seconds")
 
     # Cache performance summary
-    if intelligent_cache_manager and hasattr(intelligent_cache_manager, "get_cache_stats"):
+    if intelligent_cache_manager and hasattr(
+        intelligent_cache_manager, "get_cache_stats"
+    ):
         try:
             cache_stats = intelligent_cache_manager.get_cache_stats()
             if cache_stats:
@@ -336,92 +598,103 @@ def _cleanup_phase(
                     f"   • Cache file: "
                     f"{cache_manager.get_cache_file_path(FileSystemConstants.INTELLIGENT_CACHE_FILENAME)}"
                 )
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - stats are diagnostic only
             logger.debug(f"Could not retrieve cache stats: {e}")
 
-    # Discord notifications
-    from modules.external_services import DiscordNotifier
-
-    discord_notifier = DiscordNotifier()
-
     if context.updated_titles_list and discord_webhook_url_global:
-        logger.info("👤 Sending Discord notifications...")
-        max_titles_per_message = 15
-        num_titles = len(context.updated_titles_list)
-        rate_limited = False
-        wait_time = None
-
-        for i in range(0, num_titles, max_titles_per_message):
-            chunk = context.updated_titles_list[i : i + max_titles_per_message]
-            display_strings = []
-            for media_name, log_id_str, tmdb_id, media_type in chunk:
-                url = (
-                    MediuxConfig.get_movie_url(tmdb_id)
-                    if media_type == "movie"
-                    else MediuxConfig.get_show_url(tmdb_id)
-                )
-                display_strings.append(f"{media_name} ({log_id_str}) - <{url}>")
-
-            message_content = "Newly processed/updated titles:\n- " + "\n- ".join(
-                display_strings
+        try:
+            _send_title_list(
+                discord_webhook_url_global, context.updated_titles_list, success
             )
-            if num_titles > max_titles_per_message and i + max_titles_per_message < num_titles:
-                message_content += (
-                    f"\n...and {num_titles - (i + max_titles_per_message)} more titles."
-                )
-            elif num_titles > max_titles_per_message and i == 0:
-                message_content += (
-                    f"\n(Showing first {max_titles_per_message} of {num_titles} titles)"
-                )
+        except Exception as e:  # noqa: BLE001 - a notification must not mask the run
+            logger.error(f"Could not send Discord notifications: {type(e).__name__}")
 
-            success, wait_time_value = discord_notifier.send_notification(
-                webhook_url=discord_webhook_url_global, message=message_content
-            )
-            if not success:
-                rate_limited = True
-                wait_time = wait_time_value
-                break
+    if success:
+        logger.info("🎉 Mediux scraper completed successfully!")
+    else:
+        detail = f": {failure_reason}." if failure_reason else "."
+        logger.error(f"⚠️  Mediux scraper did not complete successfully{detail}")
+        logger.info("Everything collected before the failure has been written to disk.")
 
-        if rate_limited and wait_time:
-            DiscordNotifier.send_rate_limited_message(
-                discord_webhook_url_global, num_titles, wait_time
-            )
-        elif rate_limited:
-            DiscordNotifier.send_rate_limited_message(discord_webhook_url_global, num_titles)
 
-    if truly_fixed_and_updated and discord_webhook_url_global:
-        message_content = (
-            "The following TV shows had their YAML structure automatically fixed "
-            "and may require manual review:\n- "
-            + "\n- ".join(truly_fixed_and_updated)
+def _safe_reason(reason: str, settings: dict[str, Any]) -> str:
+    """Strip credentials and URLs from text bound for a notification."""
+    webhook = settings.get("discord_webhook_url_global")
+    secrets = [
+        settings.get(name) for name in ("plex_token", "api_key", "sonarr_api_key")
+    ] + [webhook, urlparse(webhook or "").path.strip("/")]
+    for secret in secrets:
+        if secret:
+            reason = reason.replace(str(secret), "***")
+    # Whole URLs, then the scheme-less "url: /path?query" form of urllib3.
+    reason = re.sub(r"\w+://[^\s'\")]+", "<url>", reason)
+    reason = re.sub(r"(url: )[^\s'\")]+", r"\1<url>", reason)
+    reason = re.sub(r"(?i)((?:token|api_?key)=)[^&\s'\")]+", r"\1***", reason)
+    return " ".join(reason.split())[:MAX_REASON_LENGTH]
+
+
+def _notify_problem(webhook_url: str | None, message: str) -> None:
+    """Send a failure notification without ever raising over the real error."""
+    if not webhook_url:
+        return
+    try:
+        from modules.external_services import DiscordNotifier
+
+        notifier = DiscordNotifier()
+        sent, wait = notifier.send_notification(
+            webhook_url=webhook_url, message=message
         )
-        # One message — rate limiting unlikely
-        discord_notifier.send_notification(
-            webhook_url=discord_webhook_url_global, message=message_content
+        if not sent:
+            # The title list just before this can exhaust the rate limit.
+            time.sleep(min(wait or 0, MAX_NOTIFICATION_WAIT))
+            notifier.send_notification(webhook_url=webhook_url, message=message)
+    except Exception as e:  # noqa: BLE001 - a notification must not mask the failure
+        logger.error(f"Could not send the failure notification: {type(e).__name__}")
+
+
+def run(**settings: Any) -> None:
+    """Execute one run and report a failed one on Discord.
+
+    Shutdown signals and Ctrl-C are BaseExceptions and pass through silently.
+
+    Args:
+        **settings: Keyword arguments of :func:`_run`.
+
+    Raises:
+        SystemExit: When the run could not complete. In scheduled (cron) mode
+            the scheduler catches this so a single failed run does not
+            terminate the daemon.
+    """
+    webhook_url = settings.get("discord_webhook_url_global")
+    try:
+        result = _run(**settings)
+    except (Exception, SystemExit) as e:
+        if not (isinstance(e, SystemExit) and e.code in (0, None)):
+            reason = getattr(e, "reason", None) or f"{type(e).__name__}: {e}"
+            _notify_problem(
+                webhook_url,
+                f"❌ Mediux scraper run failed: {_safe_reason(reason, settings)}",
+            )
+        raise
+
+    if result.failed:
+        _notify_problem(
+            webhook_url,
+            f"⚠️ Mediux scraper run finished, but {result.failed} of "
+            f"{result.processed + result.failed} items failed. See the log.",
         )
 
-    logger.info("🎉 Mediux scraper completed successfully!")
 
-
-def run(
+def _run(
     *,
     api_key,
-    username,
-    password,
-    profile_path,
-    nickname,
     sonarr_api_key,
     sonarr_endpoint,
-    config_path=None,
     output_dir_global=None,
     discord_webhook_url_global=None,
-    headless=True,
     process_all=False,
-    chromedriver_path=None,
-    retry_on_yaml_failure=False,
     preferred_users=None,
     excluded_users=None,
-    disable_season_fix=False,
     remove_paths=None,
     plex_url=None,
     plex_token=None,
@@ -435,11 +708,25 @@ def run(
     max_cache_memory_mb=50.0,
     memory_check_interval=100,
     namespace_configs=None,
-):
-    """Main execution function."""
+    reset_removed_posters=False,
+    keep_current_set=False,
+) -> MediaProcessingResult:
+    """Run the four phases.
+
+    Raises:
+        SystemExit: When media discovery cannot produce anything to process, or
+            processing was aborted.
+    """
     context = ScraperContext()
 
-    cache_manager = create_cache_manager_from_config(
+    # Drop services memoized by a previous run in this process (cron mode keeps
+    # the interpreter alive), so none of them can hold a cache manager that is
+    # about to be replaced by set_global_cache_manager below.
+    from modules.media_processing import ServiceFactory
+
+    ServiceFactory.reset()
+
+    cache_manager = _build_cache_manager(
         disable_cache=disable_cache,
         clear_cache=clear_cache,
         cache_dir=cache_dir,
@@ -459,8 +746,15 @@ def run(
     if excluded_users:
         logger.debug(f"Excluded users: {', '.join(excluded_users)}")
 
+    # Must run before setup, which loads the YAML this may prune.
+    plex_ready = plex_url and plex_token and plex_libraries
+    if reset_removed_posters and plex_ready and not mediux_url:
+        _reset_removed_posters_phase(plex_url, plex_token, plex_libraries)
+
+    # Phase 1: setup and configuration
     intelligent_cache_manager = _setup_phase(context, cache_manager, plex_libraries)
 
+    # Phase 2: media discovery
     media_ids_to_process, folder_map_for_media = _discover_media_phase(
         mediux_url, plex_url, plex_token, plex_libraries
     )
@@ -477,55 +771,74 @@ def run(
         sonarr_api_key=sonarr_api_key,
         sonarr_endpoint=sonarr_endpoint,
         process_all=process_all,
-        retry_on_yaml_failure=retry_on_yaml_failure,
         preferred_users=preferred_users,
         excluded_users=excluded_users,
-        disable_season_fix=disable_season_fix,
         remove_paths=remove_paths,
-        mediux_url=mediux_url,
+        keep_current_set=keep_current_set,
     )
 
-    separator = "=" * 60
-    logger.info(f"\n{separator}\n🌐 BROWSER INITIALIZATION\n{separator}")
-    logger.info("👤 Starting Chrome WebDriver...")
-    from modules.scraper import MediuxLoginManager, WebDriverManager
+    # A direct URL covers one title, so it must neither trust nor replace the
+    # records of the whole library.
+    state_path = None
+    if not (disable_cache or mediux_url):
+        state_path = cache_manager.get_cache_file_path(
+            FileSystemConstants.SYNC_STATE_FILENAME
+        )
+    context.mediux = MediuxClient()
+    context.state = SyncState(state_path)
+    context.state.load(context.mediux, process_all)
 
-    webdriver_manager = WebDriverManager(config_path)
+    run_succeeded = False
+    interrupted = False
+    failure_reason: str | None = None
 
     try:
-        webdriver_manager.init_driver(
-            headless=headless,
-            profile_path=profile_path,
-            chromedriver_path=chromedriver_path,
-        )
-        login_manager = MediuxLoginManager(webdriver_manager)
-        login_manager.login(username=username, password=password, nickname=nickname)
-        logger.info("✅ Successfully logged into Mediux")
-
-        _process_media_phase(
+        # Phase 3: media processing
+        processing_result = _process_media_phase(
             media_ids_to_process=media_ids_to_process,
             folder_map_for_media=folder_map_for_media,
             config=config,
             context=context,
-            webdriver_manager=webdriver_manager,
-            login_manager=login_manager,
-            headless=headless,
-            profile_path=profile_path,
-            chromedriver_path=chromedriver_path,
-            username=username,
-            password=password,
-            nickname=nickname,
         )
-
+        run_succeeded = processing_result.succeeded
+        if not run_succeeded:
+            failure_reason = processing_result.abort_reason
+        elif processing_result.failed:
+            logger.warning(
+                f"⚠️  {processing_result.failed} of "
+                f"{processing_result.processed + processing_result.failed} media "
+                "item(s) failed and will be tried again next run. "
+                "Everything else was processed and written normally."
+            )
+    except Exception as e:
+        failure_reason = f"{type(e).__name__}: {e}"
+        raise
+    except BaseException:
+        interrupted = True
+        raise
     finally:
+        # Phase 4: cleanup and summary. Always runs, so nothing already
+        # collected is lost, but it is told whether the run actually succeeded.
         _cleanup_phase(
             context=context,
             cache_manager=cache_manager,
             intelligent_cache_manager=intelligent_cache_manager,
             output_dir_global=output_dir_global,
-            discord_webhook_url_global=discord_webhook_url_global,
+            discord_webhook_url_global=None
+            if interrupted
+            else discord_webhook_url_global,
             media_ids_to_process=media_ids_to_process,
-            webdriver_manager=webdriver_manager,
             duration=time.time() - start_time,
+            success=run_succeeded,
+            failure_reason=failure_reason,
+            state=context.state,
         )
 
+    if not run_succeeded:
+        # Exit non-zero so `echo $?`, a systemd unit or a CI step agrees with
+        # the log. In cron mode schedule_run() catches SystemExit, so the daemon
+        # survives and the next occurrence still fires.
+        error = SystemExit(1)
+        error.reason = failure_reason
+        raise error
+    return processing_result

@@ -7,9 +7,53 @@ on:
     # Just in-case if ever needed.
     tags:
       - "v*.*.*"
+  pull_request:
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # 3.12 matches the python:3.12-alpine runtime image the container is built
+      # from. Keep these two in sync when the base image is bumped.
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      # The rule set lives in ruff.toml so a ruff upgrade cannot silently
+      # change what is enforced. It is expected to pass cleanly; do not add
+      # --select here or the repo config is bypassed.
+      - name: Lint with ruff
+        run: ruff check --output-format=github .
+
+      - name: Check formatting
+        run: ruff format --check .
+
+      - name: Run tests
+        run: pytest
+
   build-and-publish:
+    needs: test
+    # Never run on pull requests. GitHub does not expose secrets to fork PRs,
+    # so the Docker Hub login and the ${{ secrets.DOCKER_USERNAME }} image
+    # reference would both fail even though `push:` is already disabled. The
+    # `test` job is what PRs need, and it runs above.
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -18,9 +62,6 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3

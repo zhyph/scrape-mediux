@@ -6,16 +6,42 @@ including ID resolution, title similarity calculations, and external ID lookups.
 """
 
 import logging
+import math
 import re
+import time
 from collections.abc import Mapping, Sequence
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, NamedTuple
+from urllib.parse import quote
 
 import requests
 
+from modules.base import HttpConstants
 from modules.http_client import get_global_session
 from modules.intelligent_cache import get_cache_manager
 
 logger = logging.getLogger(__name__)
+
+# Bounded handling for TMDB 429 responses. The generic urllib3 retry policy
+# already backs off, but TMDB sends an explicit Retry-After that is worth
+# honoring for a short, capped window before giving up on the request.
+_TMDB_MAX_RATE_LIMIT_RETRIES = 2
+_TMDB_MAX_RETRY_AFTER_SECONDS = 10
+
+
+class DirectTMDBLookup(NamedTuple):
+    """Outcome of probing the TMDB /tv and /movie endpoints for one id.
+
+    `lookup_failed` is True when at least one probe was inconclusive (network
+    error, 5xx, auth failure, or an exhausted rate limit) rather than a clean
+    404. An inconclusive probe must never be recorded as "this id does not
+    exist", because that answer would then be cached for 24 hours.
+    """
+
+    tv_exists: bool
+    movie_exists: bool
+    tv_response: requests.Response | None
+    movie_response: requests.Response | None
+    lookup_failed: bool
 
 
 class TitleSimilarityCalculator:
@@ -67,49 +93,169 @@ class TMDBClient:
         self.similarity_calculator = TitleSimilarityCalculator()
         self.logger = logging.getLogger(__name__)
 
+    @staticmethod
+    def _parse_retry_after(response: requests.Response) -> int:
+        """Read a bounded Retry-After delay (in seconds) from a 429 response."""
+        header = response.headers.get("Retry-After") if response.headers else None
+        try:
+            wait_seconds = max(0, math.ceil(float(header)))
+        except (TypeError, ValueError):
+            wait_seconds = 1
+
+        return min(wait_seconds, _TMDB_MAX_RETRY_AFTER_SECONDS)
+
+    def _get(self, url: str, params: dict[str, str] | None = None) -> requests.Response:
+        """
+        Perform a GET against TMDB, honoring a bounded Retry-After on 429.
+
+        Args:
+            url: Fully qualified TMDB URL
+            params: Optional query parameters
+
+        Returns:
+            The final response, which may still be a 429 if the retries were
+            exhausted.
+
+        Raises:
+            requests.RequestException: If the request could not be completed.
+        """
+        session = get_global_session()
+
+        for attempt in range(_TMDB_MAX_RATE_LIMIT_RETRIES + 1):
+            response = session.get(
+                url,
+                headers=self.headers,
+                params=params,
+                timeout=HttpConstants.REQUEST_TIMEOUT,
+            )
+
+            if response.status_code != 429 or attempt == _TMDB_MAX_RATE_LIMIT_RETRIES:
+                return response
+
+            wait_seconds = self._parse_retry_after(response)
+            self.logger.warning(
+                f"TMDB rate limit hit for {url}. Waiting {wait_seconds}s before retry "
+                f"{attempt + 1}/{_TMDB_MAX_RATE_LIMIT_RETRIES}."
+            )
+            if wait_seconds:
+                time.sleep(wait_seconds)
+
+        return response
+
+    def _probe_tmdb_endpoint(
+        self, url: str, label: str, media_id: str
+    ) -> tuple[bool, requests.Response | None, bool]:
+        """
+        Probe a single TMDB detail endpoint for an id.
+
+        Args:
+            url: Detail endpoint URL to probe
+            label: Human readable endpoint name, used for logging
+            media_id: TMDB ID being probed, used for logging
+
+        Returns:
+            Tuple of (exists, response, inconclusive). `exists` is only True on
+            a 200. `inconclusive` is True for anything that is neither a 200
+            nor a 404, so the caller can avoid caching a false negative.
+        """
+        try:
+            response = self._get(url)
+        except requests.RequestException as e:
+            self.logger.warning(
+                f"Error checking {label} endpoint for TMDB ID {media_id}: {e}. "
+                f"Treating the result as unknown."
+            )
+            return False, None, True
+
+        if response.status_code == 200:
+            return True, response, False
+
+        if response.status_code == 404:
+            self.logger.debug(f"TMDB ID {media_id} is not a {label}.")
+            return False, response, False
+
+        self.logger.warning(
+            f"TMDB {label} endpoint returned HTTP {response.status_code} for ID "
+            f"{media_id}. Treating the result as unknown."
+        )
+        return False, response, True
+
     def _check_direct_tmdb_api(
-        self, media_id: str
-    ) -> Tuple[bool, bool, Optional[requests.Response], Optional[requests.Response]]:
+        self, media_id: str, media_type_hint: str | None = None
+    ) -> DirectTMDBLookup:
         """
         Check if a TMDB ID exists as either movie or TV show.
 
+        TMDB numbers movies and TV shows in separate namespaces, so the same id
+        is frequently valid for both. Without a hint both endpoints must be
+        probed to detect that conflict. When the caller already knows the media
+        type (Plex reports it per library), the matching endpoint is probed
+        first and the second request is skipped once it answers.
+
         Args:
             media_id: TMDB ID to check
+            media_type_hint: Optional "tv" or "movie" known by the caller
 
         Returns:
-            Tuple of (tv_exists, movie_exists, tv_response, movie_response)
+            DirectTMDBLookup describing what was found.
         """
         self.logger.debug(f"Using TMDB ID {media_id} directly.")
 
-        tv_url = f"{self.BASE_URL}/tv/{media_id}"
-        movie_url = f"{self.BASE_URL}/movie/{media_id}"
-        tv_response = movie_response = None
+        quoted_id = quote(str(media_id), safe="")
+        tv_url = f"{self.BASE_URL}/tv/{quoted_id}"
+        movie_url = f"{self.BASE_URL}/movie/{quoted_id}"
+        hint = media_type_hint if media_type_hint in ("tv", "movie") else None
 
-        session = get_global_session()
-        try:
-            tv_response = session.get(tv_url, headers=self.headers)
-        except Exception as e:
-            self.logger.debug(f"Error checking TV endpoint for TMDB ID {media_id}: {e}")
+        if hint == "tv":
+            tv_exists, tv_response, tv_failed = self._probe_tmdb_endpoint(
+                tv_url, "TV", media_id
+            )
+            if tv_exists or tv_failed:
+                return DirectTMDBLookup(tv_exists, False, tv_response, None, tv_failed)
 
-        try:
-            movie_response = session.get(movie_url, headers=self.headers)
-        except Exception as e:
-            self.logger.debug(
-                f"Error checking movie endpoint for TMDB ID {media_id}: {e}"
+            movie_exists, movie_response, movie_failed = self._probe_tmdb_endpoint(
+                movie_url, "movie", media_id
+            )
+            return DirectTMDBLookup(
+                False, movie_exists, None, movie_response, movie_failed
             )
 
-        tv_exists = tv_response is not None and tv_response.status_code == 200
-        movie_exists = movie_response is not None and movie_response.status_code == 200
+        if hint == "movie":
+            movie_exists, movie_response, movie_failed = self._probe_tmdb_endpoint(
+                movie_url, "movie", media_id
+            )
+            if movie_exists or movie_failed:
+                return DirectTMDBLookup(
+                    False, movie_exists, None, movie_response, movie_failed
+                )
 
-        return tv_exists, movie_exists, tv_response, movie_response
+            tv_exists, tv_response, tv_failed = self._probe_tmdb_endpoint(
+                tv_url, "TV", media_id
+            )
+            return DirectTMDBLookup(tv_exists, False, tv_response, None, tv_failed)
+
+        tv_exists, tv_response, tv_failed = self._probe_tmdb_endpoint(
+            tv_url, "TV", media_id
+        )
+        movie_exists, movie_response, movie_failed = self._probe_tmdb_endpoint(
+            movie_url, "movie", media_id
+        )
+
+        return DirectTMDBLookup(
+            tv_exists,
+            movie_exists,
+            tv_response,
+            movie_response,
+            tv_failed or movie_failed,
+        )
 
     def _resolve_direct_tmdb_conflict(
         self,
         media_id: str,
-        media_name: Optional[str],
+        media_name: str | None,
         tv_response: requests.Response,
         movie_response: requests.Response,
-    ) -> Tuple[str, str]:
+    ) -> tuple[str, str]:
         """
         Resolve conflict when TMDB ID exists as both movie and TV show.
 
@@ -128,7 +274,7 @@ class TMDBClient:
 
         if not media_name:
             self.logger.info("No media name provided. Defaulting to TV show.")
-            return media_id, "tv"
+            return str(media_id), "tv"
 
         tv_data = tv_response.json()
         movie_data = movie_response.json()
@@ -143,16 +289,16 @@ class TMDBClient:
 
         if tv_score > movie_score:
             self.logger.info(f"Selected TV show '{tv_title}' based on title similarity")
-            return media_id, "tv"
+            return str(media_id), "tv"
         else:
             self.logger.info(
                 f"Selected movie '{movie_title}' based on title similarity"
             )
-            return media_id, "movie"
+            return str(media_id), "movie"
 
     def _query_external_id(
         self, media_id: str, external_source: str
-    ) -> Tuple[List[Dict], List[Dict]]:
+    ) -> tuple[list[dict], list[dict]]:
         """
         Query TMDB API for external ID to get TMDB ID.
 
@@ -166,10 +312,11 @@ class TMDBClient:
         self.logger.debug(
             f"Fetching TMDB ID for {external_source} {media_id} from TMDB API..."
         )
-        url = f"{self.BASE_URL}/find/{media_id}?external_source={external_source}"
+        # The id is a path segment and must be escaped: a Plex GUID containing
+        # '?' or '&' would otherwise corrupt the query string.
+        url = f"{self.BASE_URL}/find/{quote(str(media_id), safe='')}"
 
-        session = get_global_session()
-        response = session.get(url, headers=self.headers)
+        response = self._get(url, params={"external_source": external_source})
         response.raise_for_status()
         data = response.json()
 
@@ -179,10 +326,10 @@ class TMDBClient:
         self,
         media_id: str,
         external_source: str,
-        media_name: Optional[str],
-        movie_result: Dict,
-        tv_result: Dict,
-    ) -> Tuple[str, str]:
+        media_name: str | None,
+        movie_result: dict,
+        tv_result: dict,
+    ) -> tuple[str, str]:
         """
         Resolve conflict when external ID matches both movie and TV show.
 
@@ -215,12 +362,12 @@ class TMDBClient:
                 self.logger.info(
                     f"Selected TV show '{tv_title}' based on title similarity"
                 )
-                return tv_result["id"], "tv"
+                return str(tv_result["id"]), "tv"
             else:
                 self.logger.info(
                     f"Selected movie '{movie_title}' based on title similarity"
                 )
-                return movie_result["id"], "movie"
+                return str(movie_result["id"]), "movie"
         else:
             # Use confidence scoring based on vote count and popularity
             movie_confidence = movie_result.get("vote_count", 0) * 2 + movie_result.get(
@@ -231,16 +378,72 @@ class TMDBClient:
             )
 
             if tv_confidence > movie_confidence:
-                return tv_result["id"], "tv"
+                return str(tv_result["id"]), "tv"
             else:
-                return movie_result["id"], "movie"
+                return str(movie_result["id"]), "movie"
+
+    def fetch_tvdb_id_for_tv(self, tmdb_id: str) -> tuple[str | None, bool]:
+        """
+        Resolve a TV show's TVDB ID from TMDB, independently of Sonarr.
+
+        Kometa keys TV metadata by TVDB ID. Sonarr is the usual source, but it
+        is optional, so this provides a second one.
+
+        Args:
+            tmdb_id: TMDB ID of the TV show.
+
+        Returns:
+            Tuple of (tvdb_id, conclusive). ``conclusive`` is False when the
+            lookup could not be completed (network error, 5xx, exhausted rate
+            limit), so the caller can tell "TMDB lists no TVDB ID" apart from
+            "we could not find out", and nothing is cached in the latter case.
+        """
+        media_id = str(tmdb_id)
+        cache_manager = get_cache_manager()
+
+        cached = cache_manager.get_tvdb_id_for_tmdb(media_id)
+        if cached is not None:
+            return cached[0], True
+
+        url = f"{self.BASE_URL}/tv/{quote(media_id, safe='')}/external_ids"
+        exists, response, inconclusive = self._probe_tmdb_endpoint(
+            url, "tv external_ids", media_id
+        )
+
+        if inconclusive:
+            return None, False
+
+        if not exists or response is None:
+            # A 404 means TMDB has no such TV show; that is a real answer.
+            cache_manager.set_tvdb_id_for_tmdb(media_id, None)
+            return None, True
+
+        try:
+            payload = response.json()
+        except ValueError as e:
+            self.logger.warning(
+                f"TMDB external_ids for {media_id} was not valid JSON: {e}. "
+                f"Treating the result as unknown."
+            )
+            return None, False
+
+        raw_tvdb_id = payload.get("tvdb_id")
+        tvdb_id = str(raw_tvdb_id) if raw_tvdb_id else None
+        cache_manager.set_tvdb_id_for_tmdb(media_id, tvdb_id)
+        if tvdb_id:
+            self.logger.info(
+                f"Resolved TVDB ID {tvdb_id} for TMDB {media_id} via TMDB "
+                f"external_ids (no Sonarr result)."
+            )
+        return tvdb_id, True
 
     def fetch_tmdb_id(
         self,
         media_id: str,
         external_source: str,
-        media_name: Optional[str] = None,
-    ) -> Tuple[Optional[str], Optional[str]]:
+        media_name: str | None = None,
+        media_type_hint: str | None = None,
+    ) -> tuple[str | None, str | None]:
         """
         Fetch TMDB ID for a given media ID from external source.
 
@@ -248,38 +451,59 @@ class TMDBClient:
             media_id: Media ID to look up
             external_source: Type of external source (imdb_id, tvdb_id, tmdb_id)
             media_name: Optional media name for conflict resolution
+            media_type_hint: Optional "tv" or "movie" already known by the
+                caller, used to avoid a second TMDB request on the direct path
 
         Returns:
-            Tuple of (tmdb_id, media_type) or (None, None) if not found
+            Tuple of (tmdb_id, media_type) or (None, None) if not found or if
+            the lookup could not be completed
         """
-        # Use intelligent cache
+        # Use intelligent cache. A cached negative lookup is stored as
+        # (None, None), which is falsy, so presence must be tested explicitly
+        # or the negative TTL never takes effect.
         cache_manager = get_cache_manager()
         cached_result = cache_manager.get_tmdb_id(media_id, external_source)
 
-        if cached_result:
+        if cached_result is not None:
             self.logger.info(
                 f"Fetching TMDB ID for {external_source} {media_id} from intelligent cache."
             )
             return cached_result
 
-        if external_source == "tmdb_id":
-            tv_exists, movie_exists, tv_response, movie_response = (
-                self._check_direct_tmdb_api(media_id)
-            )
+        lookup_failed = False
 
-            if tv_exists and movie_exists and tv_response and movie_response:
+        if external_source == "tmdb_id":
+            lookup = self._check_direct_tmdb_api(
+                media_id, media_type_hint=media_type_hint
+            )
+            lookup_failed = lookup.lookup_failed
+            tv_response = lookup.tv_response
+            movie_response = lookup.movie_response
+
+            if (
+                lookup.tv_exists
+                and lookup.movie_exists
+                and tv_response
+                and movie_response
+            ):
                 tmdb_id, media_type = self._resolve_direct_tmdb_conflict(
                     media_id=media_id,
                     media_name=media_name,
                     tv_response=tv_response,
                     movie_response=movie_response,
                 )
-            elif tv_exists:
+            elif lookup.tv_exists:
                 self.logger.info(f"TMDB ID {media_id} identified as TV show.")
-                tmdb_id, media_type = media_id, "tv"
-            elif movie_exists:
+                tmdb_id, media_type = str(media_id), "tv"
+            elif lookup.movie_exists:
                 self.logger.info(f"TMDB ID {media_id} identified as movie.")
-                tmdb_id, media_type = media_id, "movie"
+                tmdb_id, media_type = str(media_id), "movie"
+            elif lookup_failed:
+                self.logger.error(
+                    f"Could not determine whether TMDB ID {media_id} is a movie or a "
+                    f"TV show: the lookup was inconclusive."
+                )
+                tmdb_id, media_type = None, None
             else:
                 self.logger.error(f"TMDB ID {media_id} not found as movie or TV show.")
                 tmdb_id, media_type = None, None
@@ -298,20 +522,26 @@ class TMDBClient:
                     tv_result=tv_results[0],
                 )
             elif movie_results:
-                tmdb_id = movie_results[0]["id"]
+                tmdb_id = str(movie_results[0]["id"])
                 media_type = "movie"
             elif tv_results:
-                tmdb_id = tv_results[0]["id"]
+                tmdb_id = str(tv_results[0]["id"])
                 media_type = "tv"
             else:
                 tmdb_id, media_type = None, None
 
-        if tmdb_id:
-            tmdb_id = str(tmdb_id)
-
-        # Store in intelligent cache
+        # Store in intelligent cache. An inconclusive lookup must not be cached
+        # as a negative result, or a transient outage would suppress the item
+        # for the whole negative TTL.
         if tmdb_id and media_type:
             cache_manager.set_tmdb_id(media_id, external_source, tmdb_id, media_type)
+        elif lookup_failed:
+            self.logger.debug(
+                f"Not caching a negative result for {external_source} {media_id}: "
+                f"the lookup was inconclusive."
+            )
+        else:
+            cache_manager.set_tmdb_id_not_found(media_id, external_source)
 
         self.logger.debug(
             f"TMDB ID for {external_source} {media_id}: {tmdb_id}, Media Type: {media_type}"

@@ -1,15 +1,16 @@
 """
 Data processing and filtering utilities for Mediux Scraper.
 
-This module handles YAML data filtering, structure preprocessing, data comparison,
-and change detection for the Mediux scraper.
+This module handles YAML data filtering, data comparison, and change detection
+for the Mediux scraper.
 """
 
+import copy
 import logging
 import re
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any
 
-from modules.base import CachedService, YAMLService, MediuxConfig
+from modules.base import CachedService, MediuxConfig, YAMLService
 
 logger = logging.getLogger(__name__)
 
@@ -22,7 +23,7 @@ class YAMLDataFilter(CachedService):
         super().__init__(cache_manager)
         self.yaml_service = yaml_service if yaml_service else YAMLService()
 
-    def _matches_path_pattern(self, current_path: List[str], pattern: str) -> bool:
+    def _matches_path_pattern(self, current_path: list[str], pattern: str) -> bool:
         """
         Check if a path matches a pattern with wildcards.
 
@@ -47,13 +48,11 @@ class YAMLDataFilter(CachedService):
             if path_parts[-1] != field_name:
                 return False
 
-            # For basic field patterns, only match top-level fields (directly under media ID)
-            # Don't match fields that are nested deeper in structures like seasons or episodes
-            if len(path_parts) != 2:
-                # This field is nested deeper than the top level - don't match basic field patterns
-                return False
-
-            return True
+            # A bare field name only matches a top-level field (directly under
+            # the media ID). A path of any other depth is nested inside
+            # seasons/episodes, which a bare pattern must not reach - use a
+            # dotted pattern such as "seasons.*.url_poster" for those.
+            return len(path_parts) == 2
 
         # For dotted patterns, try to match at every possible starting position in the path
         for start_pos in range(len(path_parts) - len(pattern_parts) + 1):
@@ -69,7 +68,7 @@ class YAMLDataFilter(CachedService):
         return False
 
     def _should_remove_path(
-        self, current_path: List[str], remove_paths: Optional[List[str]]
+        self, current_path: list[str], remove_paths: list[str] | None
     ) -> bool:
         """
         Determine if a path should be removed based on remove_paths patterns.
@@ -98,8 +97,8 @@ class YAMLDataFilter(CachedService):
         return False
 
     def filter_yaml_data_by_paths(
-        self, yaml_data: Dict[str, Any], remove_paths: Optional[List[str]] = None
-    ) -> Dict[str, Any]:
+        self, yaml_data: dict[str, Any], remove_paths: list[str] | None = None
+    ) -> dict[str, Any]:
         """
         Filter YAML data by removing specified fields using path patterns.
 
@@ -118,29 +117,41 @@ class YAMLDataFilter(CachedService):
 
         self.logger.debug(f"Filtering YAML data with remove_paths: {remove_paths}")
 
-        def filter_recursive(obj: Any, path: List[str]) -> Any:
-            """Apply remove_paths filtering recursively."""
+        def filter_recursive(obj: Any, path: list[str]) -> Any:
+            """Apply remove_paths filtering recursively.
+
+            Keys are deleted from the mapping in place rather than copied into
+            a new one. Rebuilding produced plain dicts, which discarded
+            ruamel's round-trip comment attributes - including the
+            "# ... https://mediux.io/sets/N" annotation that is the only
+            source of ./out/ppsh-bulk.txt - so every user with remove_paths
+            configured silently lost their bulk import file.
+            """
             if isinstance(obj, dict):
-                filtered_dict = {}
-                for key, value in obj.items():
+                for key in list(obj.keys()):
                     new_path = path + [str(key)]
                     # Check if this field (key) should be removed
-                    field_should_be_removed = self._should_remove_path(
-                        new_path, remove_paths
-                    )
-                    if not field_should_be_removed:
-                        if isinstance(value, (dict, list)):
-                            filtered_value = filter_recursive(value, new_path)
-                            # Only add the key if the filtered value is not None and not empty
-                            if filtered_value is not None and not (
-                                isinstance(filtered_value, dict)
-                                and len(filtered_value) == 0
-                            ):
-                                filtered_dict[key] = filtered_value
-                        else:
-                            # For leaf values, add them directly since we've already checked the key path
-                            filtered_dict[key] = value
+                    if self._should_remove_path(new_path, remove_paths):
+                        del obj[key]
+                        continue
+
+                    value = obj[key]
+                    if isinstance(value, (dict, list)):
+                        filtered_value = filter_recursive(value, new_path)
+                        # Keep the key whenever filter_recursive returned a
+                        # value: an empty dict here is a deliberate
+                        # placeholder (e.g. a season/episode entry that
+                        # lost all its fields to filtering), not a signal
+                        # to drop the key.
+                        if filtered_value is None:
+                            del obj[key]
+                        elif filtered_value is not value:
+                            # Assigning to an existing key keeps that key's
+                            # comment: ruamel stores comments against the key,
+                            # not the value.
+                            obj[key] = filtered_value
                 # Handle empty structures intelligently for Kometa compatibility
+                filtered_dict = obj
                 if not filtered_dict:
                     # Check if this is the seasons section - convert to empty list for Kometa
                     if path and len(path) >= 1 and path[-1] == "seasons":
@@ -167,18 +178,23 @@ class YAMLDataFilter(CachedService):
                     return {}
 
                 # Check if this is the seasons section and all its children are empty
-                if path and len(path) >= 1 and path[-1] == "seasons":
-                    # Check if all values in the seasons dict are empty
-                    if all(
+                # Kometa cannot iterate a mapping of empty seasons, so a
+                # seasons block whose entries all filtered down to nothing
+                # becomes an empty list instead.
+                if (
+                    path
+                    and path[-1] == "seasons"
+                    and all(
                         isinstance(v, dict) and len(v) == 0
                         for v in filtered_dict.values()
-                    ):
-                        # All season entries are empty - convert to empty list for Kometa compatibility
-                        return []
+                    )
+                ):
+                    # All season entries are empty - convert to empty list for Kometa compatibility
+                    return []
 
                 return filtered_dict
             elif isinstance(obj, list):
-                filtered_list = []
+                kept = []
                 for i, item in enumerate(obj):
                     new_path = path + [str(i)]
                     if not self._should_remove_path(new_path, remove_paths):
@@ -188,11 +204,15 @@ class YAMLDataFilter(CachedService):
                                 isinstance(filtered_item, dict)
                                 and len(filtered_item) == 0
                             ):
-                                filtered_list.append(filtered_item)
+                                kept.append(filtered_item)
                         else:
-                            # For list items, check if the item should be removed
-                            if not self._should_remove_path(new_path, remove_paths):
-                                filtered_list.append(item)
+                            kept.append(item)
+
+                # Replace the contents in place so a CommentedSeq keeps its
+                # round-trip metadata, for the same reason as the mapping
+                # branch above.
+                obj[:] = kept
+                filtered_list = obj
 
                 # For lists, preserve them even if they're empty to maintain structure
                 # Only mark as filtered empty if we're at the top level
@@ -209,135 +229,32 @@ class YAMLDataFilter(CachedService):
             else:
                 return obj
 
-        filtered_data = {}
-        for media_id, content in yaml_data.items():
-            if remove_paths:
-                # For remove_paths: use filtering to remove specified paths
-                filtered_content = filter_recursive(content, [str(media_id)])
-                if filtered_content is not None:
-                    filtered_data[media_id] = filtered_content
+        # Work on a copy so the caller's parsed document is left alone, and
+        # filter it in place so the top-level mapping keeps its type. The
+        # set-URL comment lives on the media ID key itself, so rebuilding this
+        # mapping as a plain dict was what actually emptied ppsh-bulk.txt for
+        # anyone using remove_paths. deepcopy preserves ruamel's comments.
+        filtered_data = copy.deepcopy(yaml_data)
+        for media_id in list(filtered_data.keys()):
+            # For remove_paths: use filtering to remove specified paths
+            filtered_content = filter_recursive(
+                filtered_data[media_id], [str(media_id)]
+            )
+            if filtered_content is None:
+                del filtered_data[media_id]
+            elif filtered_content is not filtered_data[media_id]:
+                filtered_data[media_id] = filtered_content
 
         if remove_paths:
             self.logger.info(
                 f"YAML filtering applied - removing paths: {', '.join(remove_paths)}"
             )
 
-        return filtered_data if filtered_data else yaml_data
-
-
-class YAMLStructureProcessor(CachedService):
-    """Handles YAML structure preprocessing and fixes."""
-
-    _SEASONS_RE = re.compile(r"^(?P<indent>\s*)seasons:", re.MULTILINE)
-
-    def __init__(self, yaml_service=None, cache_manager=None):
-        # Initialize parent class (provides self.cache_manager and self.logger)
-        super().__init__(cache_manager)
-        self.yaml_service = yaml_service if yaml_service else YAMLService()
-
-    def preprocess_yaml_string(self, yaml_string: str) -> Tuple[str, bool]:
-        """
-        Pre-processes a raw YAML string to fix structural issues where multiple
-        'episodes:' blocks appear directly under 'seasons:'. This is invalid YAML.
-        The function uses a targeted regex to wrap each misplaced 'episodes:' block
-        in a numbered season key.
-
-        Args:
-            yaml_string: Raw YAML string to process
-
-        Returns:
-            Tuple containing the processed YAML string and a boolean indicating
-            if any changes were made.
-        """
-        if "seasons:" not in yaml_string or "episodes:" not in yaml_string:
-            result = (yaml_string, False)
-            return result
-
-        seasons_match = self._SEASONS_RE.search(yaml_string)
-        if not seasons_match:
-            result = (yaml_string, False)
-            return result
-
-        seasons_indent = seasons_match.group("indent")
-        valid_season_indent = seasons_indent + "  "
-        misplaced_episode_indent = valid_season_indent + "  "
-
-        regex = re.compile(
-            f"^{re.escape(misplaced_episode_indent)}episodes:", re.MULTILINE
-        )
-        matches = regex.findall(yaml_string)
-
-        if not matches:
-            result = (yaml_string, False)
-            return result
-
-        season_count = 1
-
-        def season_replacer(match):
-            nonlocal season_count
-            replacement = f"{valid_season_indent}{season_count}:\n{match.group(0)}"
-            season_count += 1
-            return replacement
-
-        self.logger.info(
-            f"Preprocessing YAML to fix {len(matches)} misplaced 'episodes' blocks."
-        )
-        processed_yaml = regex.sub(season_replacer, yaml_string)
-
-        result = (processed_yaml, True)
-        return result
-
-    def remap_null_top_level_key(
-        self, yaml_string: str, expected_id: str, media_name: str
-    ) -> Tuple[str, bool]:
-        """
-        Detect a null top-level key in a YAML string and remap it to the
-        expected media ID. This happens when Mediux has no TVDB ID for a
-        show and emits ``null:`` as the root key, which Kometa rejects.
-
-        Args:
-            yaml_string: Raw YAML string returned by the scraper.
-            expected_id: The correct ID to use as the top-level key
-                         (tvdb_id for TV, tmdb_id for movies).
-            media_name: Human-readable name used in log messages.
-
-        Returns:
-            Tuple of (possibly-modified yaml string, bool indicating whether
-            remapping occurred).
-        """
-        if not yaml_string or not expected_id:
-            return yaml_string, False
-
-        try:
-            parsed = self.yaml_service.load_from_string(yaml_string)
-            if not isinstance(parsed, dict) or None not in parsed:
-                return yaml_string, False
-
-            self.logger.warning(
-                f"Mediux returned a null top-level key for '{media_name}'. "
-                f"Re-keying to '{expected_id}'."
-            )
-
-            typed_key = int(expected_id) if str(expected_id).isdigit() else expected_id
-            remapped = {}
-            for key, value in parsed.items():
-                remapped[typed_key if key is None else key] = value
-
-            result = self.yaml_service.dump_to_string(remapped)
-            if result is None:
-                self.logger.error(
-                    f"Failed to serialize remapped YAML for '{media_name}'. "
-                    f"Returning original YAML string."
-                )
-                return yaml_string, False
-            return result, True
-
-        except Exception as e:
-            self.logger.error(
-                f"Failed to remap null key for '{media_name}': {e}. "
-                f"Returning original YAML string."
-            )
-            return yaml_string, False
+        # Always return the filtered result, even when it is empty. Falling
+        # back to the unfiltered input here would write out exactly the fields
+        # the user asked remove_paths to strip. Callers detect the empty /
+        # "_filtered_empty_" outcome and handle it explicitly.
+        return filtered_data
 
 
 class DataComparisonEngine(CachedService):
@@ -404,9 +321,9 @@ class DataComparisonEngine(CachedService):
         media_name: str,
         media_type: str,
         tmdb_id: str,
-        tvdb_id_for_tv: Optional[str],
-        remove_paths: Optional[List[str]] = None,
-    ) -> Optional[Dict[str, Any]]:
+        tvdb_id_for_tv: str | None,
+        remove_paths: list[str] | None = None,
+    ) -> dict[str, Any] | None:
         """
         Extract comparable content from scraped YAML data.
 
@@ -432,6 +349,11 @@ class DataComparisonEngine(CachedService):
                 )
                 return None
 
+            # TV entries are keyed by TVDB id when one is known, else TMDB id.
+            expected_key = str(
+                tvdb_id_for_tv if media_type == "tv" and tvdb_id_for_tv else tmdb_id
+            )
+
             from modules.tmdb_client import to_standard_dict
 
             parsed_wrapper = {
@@ -445,14 +367,16 @@ class DataComparisonEngine(CachedService):
                     yaml_data=parsed_wrapper,
                     remove_paths=remove_paths,
                 )
-                if not parsed_wrapper or (
-                    isinstance(parsed_wrapper, dict)
-                    and len(parsed_wrapper) == 1
-                    and parsed_wrapper.get("_filtered_empty_")
-                ):
-                    if isinstance(parsed_wrapper, dict) and parsed_wrapper.get(
-                        "_filtered_empty_"
-                    ):
+                filtered_empty = False
+                if isinstance(parsed_wrapper, dict) and len(parsed_wrapper) == 1:
+                    only_value = next(iter(parsed_wrapper.values()))
+                    filtered_empty = (
+                        isinstance(only_value, dict)
+                        and only_value.get("_filtered_empty_") is True
+                    )
+
+                if not parsed_wrapper or filtered_empty:
+                    if filtered_empty:
                         self.logger.info(
                             f"Filtering resulted in empty structure for '{media_name}' (TMDB: {tmdb_id}) - marked as filtered empty"
                         )
@@ -462,21 +386,14 @@ class DataComparisonEngine(CachedService):
                         )
                     return None
 
-            expected_key = str(tvdb_id_for_tv if media_type == "tv" else tmdb_id)
-
             if expected_key in parsed_wrapper:
                 return parsed_wrapper[expected_key]
-            elif len(parsed_wrapper) == 1:
-                first_key = list(parsed_wrapper.keys())[0]
-                self.logger.warning(
-                    f"Scraped YAML for '{media_name}' (TMDB: {tmdb_id}) was keyed by '{first_key}' instead of expected '{expected_key}'. Using content from '{first_key}'."
-                )
-                return parsed_wrapper[first_key]
-            else:
-                self.logger.error(
-                    f"Could not find expected key '{expected_key}' or a single key in newly parsed YAML for '{media_name}': {list(parsed_wrapper.keys())}"
-                )
-                return None
+
+            self.logger.error(
+                f"Could not find key '{expected_key}' in the new YAML for "
+                f"'{media_name}': {list(parsed_wrapper.keys())}"
+            )
+            return None
 
         except Exception as e:
             self.logger.error(
@@ -494,7 +411,7 @@ class SetURLExtractor(CachedService):
         # Initialize parent class (provides self.cache_manager and self.logger)
         super().__init__(cache_manager)
 
-    def extract_set_urls(self, yaml_data: str) -> Set[str]:
+    def extract_set_urls(self, yaml_data: str) -> set[str]:
         """
         Extract set URLs from YAML data.
 

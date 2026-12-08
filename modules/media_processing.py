@@ -2,22 +2,40 @@
 Media processing module for Mediux Scraper.
 
 This module handles the processing of individual media items,
-including scraping logic, data comparison, and result management.
+including fetching artwork, data comparison, and result management.
 """
 
 import logging
+import re
 from io import StringIO
+from typing import Any, ClassVar
 
 # Import global YAML parser instance
 from modules.config import yaml_parser
+from modules.mediux_api import fetch_title
 
 logger = logging.getLogger(__name__)
 
 
 class ServiceFactory:
-    """Factory for creating and managing service instances."""
+    """Factory for creating and managing service instances.
 
-    _instances = {}
+    The cache is process-wide, so in cron/daemon mode it outlives a single
+    run() call. Services that capture the global cache manager at construction
+    are therefore rebuilt whenever that manager has been swapped, and reset()
+    is available for callers that want to drop every instance up front.
+    """
+
+    _instances: ClassVar[dict[str, Any]] = {}
+
+    @classmethod
+    def reset(cls) -> None:
+        """Drop every memoized service instance.
+
+        Call this at the start of a run so no service can carry state (such as
+        a cache manager) over from a previous run in the same process.
+        """
+        cls._instances.clear()
 
     @classmethod
     def get_tmdb_client(cls, api_key):
@@ -31,13 +49,28 @@ class ServiceFactory:
 
     @classmethod
     def get_comparison_engine(cls):
-        """Get or create DataComparisonEngine instance."""
+        """Get or create DataComparisonEngine instance.
+
+        DataComparisonEngine binds the global cache manager at construction, so
+        the memoized instance is discarded whenever that global has been
+        replaced (run() swaps it on every invocation).
+        """
+        from modules.intelligent_cache import get_cache_manager
+
         key = "comparison_engine"
-        if key not in cls._instances:
+        cache_manager = get_cache_manager()
+        instance = cls._instances.get(key)
+
+        if (
+            instance is None
+            or getattr(instance, "cache_manager", None) is not cache_manager
+        ):
             from modules.data_processor import DataComparisonEngine
 
-            cls._instances[key] = DataComparisonEngine()
-        return cls._instances[key]
+            instance = DataComparisonEngine(cache_manager=cache_manager)
+            cls._instances[key] = instance
+
+        return instance
 
 
 class MediaProcessingPipeline:
@@ -64,7 +97,7 @@ class MediaProcessingPipeline:
                     return True
                 else:
                     logger.info(
-                        f"📺 ONGOING TV SHOW: {media_name} (ID: {key_for_log}, TMDB: {tmdb_id}) is in YAML. Will re-scrape for comparison."
+                        f"📺 ONGOING TV SHOW: {media_name} (ID: {key_for_log}, TMDB: {tmdb_id}) is in YAML. Will check for changes."
                     )
                     return False
             elif media_type == "movie":
@@ -131,8 +164,13 @@ class MediaProcessingPipeline:
         tmdb_id,
         sonarr_api_key,
         sonarr_endpoint,
+        api_key=None,
     ):
-        """Check Sonarr for TV series status and return TVDB ID and ended status."""
+        """Resolve a TV series' TVDB ID and ended status.
+
+        Kometa keys TV metadata by TVDB ID. Sonarr is the primary source but is
+        optional, so TMDB's external_ids endpoint is used as a second one.
+        """
         tvdb_id_for_tv, ended_status = None, None
 
         if media_type == "tv" and sonarr_api_key and sonarr_endpoint:
@@ -143,6 +181,18 @@ class MediaProcessingPipeline:
                 media_name=media_name,
                 tmdb_id=tmdb_id,
             )
+
+        if media_type == "tv" and not tvdb_id_for_tv and api_key:
+            resolved_tvdb_id, conclusive = ServiceFactory.get_tmdb_client(
+                api_key=api_key
+            ).fetch_tvdb_id_for_tv(str(tmdb_id))
+            if resolved_tvdb_id:
+                tvdb_id_for_tv = resolved_tvdb_id
+            elif not conclusive:
+                logger.warning(
+                    f"Could not reach TMDB to resolve a TVDB ID for "
+                    f"'{media_name}' (TMDB: {tmdb_id})."
+                )
 
         return tvdb_id_for_tv, ended_status
 
@@ -159,13 +209,29 @@ class MediaProcessingPipeline:
         """Find and return existing YAML content, status, and log key."""
         old_yaml_content, is_already_in_yaml, key_for_log = None, False, None
 
+        # Keys to look an existing entry up by, in order of preference.
+        #
+        # A TV show is normally stored under its TVDB ID. On an install without
+        # Sonarr the TVDB ID used to be unavailable, so those entries were
+        # written under the TMDB ID instead. Looking only under the TVDB ID
+        # would miss them: each show would be re-fetched and re-written under
+        # the new key while the old TMDB-keyed entry lingered forever (the
+        # writer merges, never removes).
+        # Checking the legacy key as well keeps the upgrade in place.
         if media_type == "tv":
             key_for_log = tvdb_id_for_tv
+            lookup_keys = [tvdb_id_for_tv, tmdb_id]
         elif media_type == "movie":
             key_for_log = tmdb_id
+            lookup_keys = [tmdb_id]
+        else:
+            lookup_keys = []
 
+        candidates = [str(key) for key in lookup_keys if key]
         if key_for_log:
             key_for_log = str(key_for_log)
+
+        for candidate in candidates:
             for f_name_map in folder_map_for_media.get(media_id_from_folder, []):
                 key_for_bulk_data = (
                     f_name_map[0] if isinstance(f_name_map, tuple) else f_name_map
@@ -173,150 +239,19 @@ class MediaProcessingPipeline:
                 f_bulk_data = folder_bulk_data.get(key_for_bulk_data, {})
                 metadata = f_bulk_data.get("metadata", {})
 
-                if key_for_log in metadata:
-                    old_yaml_content = metadata[key_for_log]
+                if candidate in metadata:
+                    old_yaml_content = metadata[candidate]
                     is_already_in_yaml = True
+                    if candidate != key_for_log:
+                        logger.debug(
+                            f"Found an existing entry for TMDB {tmdb_id} under the "
+                            f"legacy key '{candidate}' rather than '{key_for_log}'."
+                        )
                     break
+            if is_already_in_yaml:
+                break
 
         return old_yaml_content, is_already_in_yaml, key_for_log
-
-    def _check_tv_yaml_structure(self, new_raw_yaml, media_name):
-        """Check if TV show YAML structure is malformed and requires fixing."""
-        is_malformed = False
-
-        try:
-            parsed_for_check = yaml_parser.load(new_raw_yaml)
-
-            if not parsed_for_check or not isinstance(parsed_for_check, dict):
-                logger.warning(
-                    f"Could not parse YAML for '{media_name}' into a dictionary for checking."
-                )
-                return False
-
-            media_id_key = next(iter(parsed_for_check))
-            content = parsed_for_check.get(media_id_key)
-
-            if not content or "seasons" not in content:
-                logger.info(
-                    f"YAML for '{media_name}' has no 'seasons' block or empty content, structure is considered valid."
-                )
-                return False
-
-            seasons_node = content.get("seasons")
-            if seasons_node and seasons_node.get("episodes", None) is not None:
-                logger.info(f"Detected malformed 'seasons' block for '{media_name}'.")
-                is_malformed = True
-
-        except Exception as e:
-            logger.error(
-                f"Error while checking YAML structure for '{media_name}': {e}",
-                exc_info=True,
-            )
-
-        return is_malformed
-
-    def _fix_malformed_tv_yaml(
-        self,
-        new_raw_yaml,
-        media_name,
-        disable_season_fix,
-        tvdb_id_for_tv,
-        tmdb_id,
-        media_type,
-        fixed_titles_list,
-    ):
-        """Handle fixing of malformed TV YAML structure."""
-        if disable_season_fix:
-            logger.info(
-                f"Malformed YAML detected for '{media_name}' but automatic fix is disabled."
-            )
-            return new_raw_yaml
-
-        from modules.data_processor import YAMLStructureProcessor
-
-        structure_processor = YAMLStructureProcessor()
-        fixed_yaml, was_fixed = structure_processor.preprocess_yaml_string(
-            yaml_string=new_raw_yaml,
-        )
-
-        if was_fixed:
-            logger.info(f"YAML for '{media_name}' was successfully fixed.")
-            log_id_str = (
-                f"TVDB: {tvdb_id_for_tv}" if tvdb_id_for_tv else f"TMDB: {tmdb_id}"
-            )
-            fixed_titles_list.append((media_name, log_id_str, tmdb_id, media_type))
-        else:
-            logger.warning(
-                f"Preprocessing was triggered for '{media_name}' but no changes were made by the function."
-            )
-
-        return fixed_yaml
-
-    def _scrape_and_process_mediux_data(
-        self,
-        *,
-        tmdb_id,
-        media_type,
-        media_name,
-        retry_on_yaml_failure,
-        preferred_users,
-        excluded_users,
-        disable_season_fix,
-        tvdb_id_for_tv,
-        fixed_titles_list,
-        config,
-    ):
-        """Scrape Mediux data and process YAML structure for TV shows."""
-        # Scrape Mediux
-        from modules.scraper import MediuxScraper
-
-        scraper = MediuxScraper()
-
-        new_raw_yaml = scraper.scrape_mediux(
-            tmdb_id=tmdb_id,
-            media_type=media_type,
-            retry_on_yaml_failure=retry_on_yaml_failure,
-            preferred_users=preferred_users,
-            excluded_users=excluded_users,
-            direct_url=getattr(config, "mediux_url", None),
-        )
-
-        if not new_raw_yaml:
-            logger.warning(
-                f"No YAML data found from Mediux for '{media_name}' (TMDB ID {tmdb_id})."
-            )
-            return None
-
-        # Remap null top-level key (Mediux emits null when TVDB ID is absent)
-        expected_id = str(tvdb_id_for_tv) if media_type == "tv" and tvdb_id_for_tv else str(tmdb_id)
-        from modules.data_processor import YAMLStructureProcessor
-        structure_processor = YAMLStructureProcessor()
-        new_raw_yaml, was_remapped = structure_processor.remap_null_top_level_key(
-            yaml_string=new_raw_yaml,
-            expected_id=expected_id,
-            media_name=media_name,
-        )
-        if was_remapped:
-            logger.info(
-                f"🔑 Null key remapped to '{expected_id}' for '{media_name}' (TMDB: {tmdb_id})."
-            )
-
-        # Process YAML structure for TV shows if needed
-        if media_type == "tv":
-            is_malformed = self._check_tv_yaml_structure(new_raw_yaml, media_name)
-
-            if is_malformed:
-                new_raw_yaml = self._fix_malformed_tv_yaml(
-                    new_raw_yaml=new_raw_yaml,
-                    media_name=media_name,
-                    disable_season_fix=disable_season_fix,
-                    tvdb_id_for_tv=tvdb_id_for_tv,
-                    tmdb_id=tmdb_id,
-                    media_type=media_type,
-                    fixed_titles_list=fixed_titles_list,
-                )
-
-        return new_raw_yaml
 
     def _extract_comparable_content(
         self,
@@ -347,7 +282,16 @@ class MediaProcessingPipeline:
     ):
         """Handle the case where filtering resulted in empty structure."""
         media_id_key = next(iter(parsed_yaml.keys()))
-        final_yaml_data = f"# Filtered empty by remove_paths\n{media_id_key}:"
+        # Emit an explicit empty mapping, never a bare "<id>:". A bare key
+        # re-parses as {id: None}, and the writer's metadata.update() would put
+        # that null into the Kometa file, which Kometa cannot read at all.
+        #
+        # This does not preserve what was previously stored for the id: the
+        # writer replaces the entry either way, so the on-disk value becomes an
+        # empty mapping. That is the intended outcome here - remove_paths asked
+        # for every path of this item to be stripped - but it does mean the
+        # previous content is discarded, not merged.
+        final_yaml_data = f"# Filtered empty by remove_paths\n{media_id_key}: {{}}\n"
         logger.info(
             f"Filtering resulted in empty structure for '{media_name}' (TMDB: {tmdb_id}) - marked as filtered empty"
         )
@@ -368,21 +312,37 @@ class MediaProcessingPipeline:
             remove_paths=remove_paths,
         )
 
+    def _blank_empty_mappings(self, node, depth: int = 0) -> None:
+        """Replace nested empty mappings with None, in place.
+
+        Filtering can leave placeholder entries (a season that lost all of its
+        fields) as empty mappings. Kometa expects `1:` rather than `1: {}`.
+        This is done on the parsed structure instead of by rewriting the dumped
+        text, so comments and quoted scalars that happen to contain "x: {}"
+        cannot be corrupted. Top-level media entries are left as-is so they
+        never turn into a null-valued key.
+        """
+        if isinstance(node, dict):
+            for key, value in list(node.items()):
+                if isinstance(value, dict) and not value and depth >= 1:
+                    node[key] = None
+                else:
+                    self._blank_empty_mappings(value, depth + 1)
+        elif isinstance(node, list):
+            for item in node:
+                self._blank_empty_mappings(item, depth + 1)
+
     def _process_filtered_yaml(
         self,
         *,
         filtered_yaml,
     ):
         """Process filtered YAML result and convert to string."""
+        self._blank_empty_mappings(filtered_yaml)
+
         string_stream = StringIO()
         yaml_parser.dump(filtered_yaml, string_stream)
-        final_yaml_data = string_stream.getvalue()
-
-        import re
-
-        final_yaml_data = re.sub(r"(\s+)([^:\n]+):\s*\{\}", r"\1\2:", final_yaml_data)
-
-        return final_yaml_data
+        return string_stream.getvalue()
 
     def _perform_yaml_filtering(
         self,
@@ -403,14 +363,23 @@ class MediaProcessingPipeline:
         )
 
         if filtered_yaml:
-            # Check if the filtered result is marked as filtered empty
-            is_filtered_empty = (
-                isinstance(filtered_yaml, dict)
-                and len(filtered_yaml) == 1
-                and filtered_yaml.get("_filtered_empty_") is True
-            )
+            # The marker is nested under each emptied media-ID key. A collection
+            # set has several: siblings left with nothing are dropped so they do
+            # not blank an existing entry. The requested title comes first.
+            requested = next(iter(parsed_yaml))
+            emptied = [
+                key
+                for key, value in filtered_yaml.items()
+                if isinstance(value, dict) and value.get("_filtered_empty_") is True
+            ]
+            for key in emptied:
+                if key != requested:
+                    del filtered_yaml[key]
 
-            if is_filtered_empty:
+            if requested in emptied and len(filtered_yaml) > 1:
+                filtered_yaml[requested] = {}
+
+            if requested in emptied and len(filtered_yaml) == 1:
                 return self._handle_filtered_empty_case(
                     parsed_yaml=parsed_yaml,
                     media_name=media_name,
@@ -467,21 +436,6 @@ class MediaProcessingPipeline:
             comparison_engine=comparison_engine,
         )
         return final_yaml_data, new_comparable_content
-
-    def _process_tv_yaml_final(
-        self, *, final_yaml_data, media_name, media_type, new_comparable_content
-    ):
-        """Process final YAML data for TV shows with formatting."""
-        if media_type == "tv" and new_comparable_content:
-            try:
-                parsed_yaml_data = yaml_parser.load(final_yaml_data)
-                string_stream = StringIO()
-                yaml_parser.dump(parsed_yaml_data, string_stream)
-                final_yaml_data = string_stream.getvalue()
-            except Exception as e:
-                logger.error(f"Failed to re-process TV YAML for '{media_name}': {e}")
-
-        return final_yaml_data
 
     def _apply_filtering_and_extract_content(
         self,
@@ -546,14 +500,6 @@ class MediaProcessingPipeline:
                 comparison_engine=comparison_engine,
             )
 
-        # Apply final TV processing
-        final_yaml_data = self._process_tv_yaml_final(
-            final_yaml_data=final_yaml_data,
-            media_name=media_name,
-            media_type=media_type,
-            new_comparable_content=new_comparable_content,
-        )
-
         return final_yaml_data, new_comparable_content
 
     def _perform_comparison_and_update(
@@ -598,7 +544,9 @@ class MediaProcessingPipeline:
             new_data[folder_name][tmdb_id] = final_yaml_data
 
 
-def _log_media_header(media_name: str, media_id_from_folder, folder_map_for_media) -> None:
+def _log_media_header(
+    media_name: str, media_id_from_folder, folder_map_for_media
+) -> None:
     """Log the start-of-processing header for a single media item."""
     media_separator = "=" * 60
     library_name = "Unknown"
@@ -606,7 +554,9 @@ def _log_media_header(media_name: str, media_id_from_folder, folder_map_for_medi
         folder_entries = folder_map_for_media.get(media_id_from_folder, [])
         if folder_entries:
             first_entry = folder_entries[0]
-            library_name = first_entry[0] if isinstance(first_entry, tuple) else first_entry
+            library_name = (
+                first_entry[0] if isinstance(first_entry, tuple) else first_entry
+            )
     logger.info(media_separator)
     logger.info(f"🎬 STARTING: {media_name} [Library: {library_name}]")
     logger.info(f"   Source ID: {media_id_from_folder}")
@@ -621,8 +571,8 @@ def process_single_media_item(
     folder_map_for_media,
     config,
     media_type_from_plex=None,
-    context=None,
-):
+    context,
+) -> bool:
     """Process a single media item.
 
     Args:
@@ -632,20 +582,18 @@ def process_single_media_item(
         folder_map_for_media: Mapping of folders to media items
         config: MediaProcessingConfig object containing processing parameters
         media_type_from_plex: Optional media type hint from Plex
-        context: Optional ScraperContext for shared state management
+        context: ScraperContext carrying the API client and sync state
+
+    Returns:
+        True when MediUX was queried, False when the item was skipped.
+
+    Raises:
+        MediuxAPIError: When MediUX could not be queried.
     """
-    # Import type hints
-    from modules.base import ScraperContext
-
-    # Use provided context or create a new one for backward compatibility
-    if context is None:
-        context = ScraperContext()
-
     # Extract values from context for easier access
     new_data = context.new_data
     folder_bulk_data = context.folder_bulk_data
     updated_titles_list = context.updated_titles_list
-    fixed_titles_list = context.fixed_titles_list
 
     pipeline = MediaProcessingPipeline()
     tmdb_client = ServiceFactory.get_tmdb_client(config.api_key)
@@ -662,8 +610,11 @@ def process_single_media_item(
         tmdb_client=tmdb_client,
     )
 
-    if not tmdb_id or not media_type:
-        return
+    if not tmdb_id or media_type not in ("movie", "tv"):
+        return False
+
+    state = context.state
+    title = f"{media_type}:{tmdb_id}"
 
     tvdb_id_for_tv, ended_status = pipeline._check_sonarr_status(
         media_type=media_type,
@@ -671,19 +622,30 @@ def process_single_media_item(
         tmdb_id=tmdb_id,
         sonarr_api_key=config.sonarr_api_key,
         sonarr_endpoint=config.sonarr_endpoint,
+        api_key=config.api_key,
     )
+    # A show written under the TVDB ID that only MediUX knew about.
+    if media_type == "tv" and not tvdb_id_for_tv:
+        last_key = state.known_key(title)
+        if last_key != str(tmdb_id):
+            tvdb_id_for_tv = last_key
 
-    # Check existing YAML data
-    old_yaml_content, is_already_in_yaml, key_for_log = (
-        pipeline._get_existing_yaml_data(
+    def existing(folder_map) -> tuple:
+        return pipeline._get_existing_yaml_data(
             media_type=media_type,
             tvdb_id_for_tv=tvdb_id_for_tv,
             tmdb_id=tmdb_id,
             media_id_from_folder=media_id_from_folder,
-            folder_map_for_media=folder_map_for_media,
+            folder_map_for_media=folder_map,
             folder_bulk_data=folder_bulk_data,
         )
-    )
+
+    # Check existing YAML data, overall and per library
+    old_yaml_content, is_already_in_yaml, key_for_log = existing(folder_map_for_media)
+    present = [
+        existing({media_id_from_folder: [library]})[1]
+        for library in folder_map_for_media.get(media_id_from_folder, [])
+    ]
 
     # Determine if we should skip scraping based on series status
     should_skip = pipeline.should_skip_scraping(
@@ -696,31 +658,57 @@ def process_single_media_item(
         process_all_flag=config.process_all,
     )
 
+    if not should_skip and state.should_skip(title, present):
+        logger.info(f"⏭️  SKIPPING: {media_name} - no changes on MediUX since last run.")
+        should_skip = True
+
     if should_skip:
         logger.info(f"{'=' * 60}\n")
-        return
+        return False
 
-    # Scrape and process Mediux data
-    new_raw_yaml = pipeline._scrape_and_process_mediux_data(
-        tmdb_id=tmdb_id,
-        media_type=media_type,
-        media_name=media_name,
-        retry_on_yaml_failure=config.retry_on_yaml_failure,
+    current_images: list[str] = []
+    keep_keys: set[str] = set()
+    if config.keep_current_set:
+        current_images = re.findall(
+            r"mediux\.(?:pro|io)/assets/(?:\w+/)?([0-9a-f-]{36})",
+            str(old_yaml_content),
+        )
+        for library in folder_map_for_media.get(media_id_from_folder, []):
+            name = library[0] if isinstance(library, tuple) else library
+            keep_keys.update(folder_bulk_data.get(name, {}).get("metadata", {}))
+
+    artwork = fetch_title(
+        context.mediux,
+        media_type,
+        tmdb_id,
+        tvdb_id=tvdb_id_for_tv,
         preferred_users=config.preferred_users,
         excluded_users=config.excluded_users,
-        disable_season_fix=config.disable_season_fix,
-        tvdb_id_for_tv=tvdb_id_for_tv,
-        fixed_titles_list=fixed_titles_list,
-        config=config,
+        current_images=current_images,
+        keep_keys=keep_keys,
     )
 
-    if not new_raw_yaml:
-        return
+    if artwork.text is None:
+        logger.warning(
+            f"No poster set available on Mediux for '{media_name}' (TMDB ID {tmdb_id})."
+        )
+        # "found" is what the next run expects to see in the YAML, so an
+        # existing entry still counts.
+        state.remember(
+            title,
+            found=bool(present) and all(present),
+            ids=artwork.ids,
+            key=artwork.key,
+        )
+        return True
+
+    if media_type == "tv" and artwork.key != str(tmdb_id):
+        tvdb_id_for_tv = artwork.key
 
     # Apply filtering and extract comparable content
     final_yaml_data, new_comparable_content = (
         pipeline._apply_filtering_and_extract_content(
-            new_raw_yaml=new_raw_yaml,
+            new_raw_yaml=artwork.text,
             media_name=media_name,
             tmdb_id=tmdb_id,
             tvdb_id_for_tv=tvdb_id_for_tv,
@@ -746,6 +734,9 @@ def process_single_media_item(
         new_data=new_data,
     )
 
+    state.remember(title, found=True, ids=artwork.ids, key=artwork.key)
+
     # Mark completion of this media item with prominent separator
     logger.info(f"✅ COMPLETED: {media_name}")
     logger.info(f"{'=' * 60}\n")
+    return True
