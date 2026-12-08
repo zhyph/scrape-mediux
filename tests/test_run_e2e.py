@@ -469,3 +469,20 @@ def test_keep_current_set_leaves_existing_collection_siblings(world, keep):
     sibling = world.metadata("movies")[170]["url_poster"]
     assert ("hand-picked" in sibling) == keep
     assert 1562 in world.metadata("movies")
+
+
+def test_a_run_moves_old_links_before_deciding_what_to_skip(world):
+    kometa = world.root / "kometa"
+    kometa.mkdir(parents=True, exist_ok=True)
+    image = "ec1423c2-5f8e-4760-b2cb-d4933e951a85"
+    (kometa / "movies_data.yml").write_text(
+        "metadata:\n  12244: # 9 (2009) Poster by Wikid82 on MediUX. "
+        f"https://mediux.pro/sets/33055\n    url_poster: https://api.mediux.pro/assets/{image}\n"
+    )
+
+    world.run()
+
+    # The movie was already in the file, so only the migration can have done this.
+    assert world.metadata("movies")[12244]["url_poster"].startswith(
+        "https://img.mediux.io/assets/original/"
+    )

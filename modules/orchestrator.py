@@ -38,6 +38,7 @@ from modules.intelligent_cache import (
     create_cache_manager_from_config,
     set_global_cache_manager,
 )
+from modules.link_migration import migrate_links
 from modules.mediux_api import MediuxClient
 from modules.sync_state import SyncState
 
@@ -751,6 +752,12 @@ def _run(
     if reset_removed_posters and plex_ready and not mediux_url:
         _reset_removed_posters_phase(plex_url, plex_token, plex_libraries)
 
+    # Like the above, before setup loads the YAML. A direct URL run covers one
+    # title and leaves the rest of the library alone.
+    mediux = MediuxClient()
+    if not mediux_url:
+        migrate_links(mediux, FileSystemConstants.KOMETA_DIR)
+
     # Phase 1: setup and configuration
     intelligent_cache_manager = _setup_phase(context, cache_manager, plex_libraries)
 
@@ -784,7 +791,7 @@ def _run(
         state_path = cache_manager.get_cache_file_path(
             FileSystemConstants.SYNC_STATE_FILENAME
         )
-    context.mediux = MediuxClient()
+    context.mediux = mediux
     context.state = SyncState(state_path)
     context.state.load(context.mediux, process_all)
 
