@@ -29,3 +29,5 @@ psutil==7.2.2
 # need room to resolve compatible versions.
 urllib3>=2.7.0
 idna>=3.15
+# certifi < 2026.10.18 -> GHSA-6q48-6c7w-9gw2 (9.1)
+certifi>=2026.10.18
