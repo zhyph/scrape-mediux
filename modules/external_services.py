@@ -5,10 +5,12 @@ This module handles integrations with external services like Sonarr,
 Discord notifications, and Plex API for media discovery.
 """
 
+import hashlib
 import logging
 import math
 import time
 from collections import defaultdict
+from typing import Any
 
 import requests
 
@@ -252,6 +254,12 @@ class SonarrClient:
         return None, None
 
 
+# SHA-1 of the "This Poster Art has been removed" image MediUX serves in place of
+# taken-down artwork. Plex names uploads by content hash.
+# ponytail: one known image; add hashes here if MediUX ships another variant.
+REMOVED_POSTER_SHA1 = "0218f757115c3c1fb9b60a7127870debacb9f215"
+
+
 class PlexClient:
     """Client for interacting with Plex API."""
 
@@ -336,6 +344,90 @@ class PlexClient:
             guids[agent] = external_id
 
         return guids
+
+    def reset_removed_posters(self, libraries: list[str]) -> dict[str, set[str]]:
+        """
+        Replace MediUX "removed" notice posters with a Plex-supplied poster.
+
+        Checks every movie, show and season in the libraries.
+
+        Returns:
+            Mapping of library name to the external ids of affected titles, so
+            their Kometa entries can be dropped and scraped again.
+        """
+        plex = self._get_plex_server()
+        affected: dict[str, set[str]] = defaultdict(set)
+
+        for lib_name in libraries:
+            try:
+                library = plex.library.section(lib_name)
+                items = library.all()
+            except Exception as e:
+                self.logger.error(f"Could not check library '{lib_name}': {e}")
+                continue
+
+            for item in items:
+                try:
+                    targets = [item]
+                    if library.type == "show":
+                        targets += item.seasons()
+                    for target in targets:
+                        if self._reset_if_removed(target, item.title):
+                            guids = self._parse_guids(item.guids, item.title)
+                            # One id only: TMDB and TVDB numbers overlap, so a
+                            # show's TMDB id can be another show's YAML key.
+                            key = guids.get("tmdb")
+                            if library.type == "show":
+                                key = guids.get("tvdb") or key
+                            if key:
+                                affected[lib_name].add(key)
+                except Exception as e:
+                    self.logger.warning(
+                        f"Could not check posters of '{item.title}': {e}"
+                    )
+
+        return dict(affected)
+
+    def _thumb_sha1(self, thumb: str) -> str:
+        assert self._plex_session is not None  # set by _get_plex_server
+        response = self._plex_session.get(
+            f"{self.url}{thumb}",
+            headers={"X-Plex-Token": self.token},
+            timeout=HttpConstants.LIBRARY_SCAN_TIMEOUT,
+        )
+        response.raise_for_status()
+        return hashlib.sha1(response.content, usedforsecurity=False).hexdigest()
+
+    def _reset_if_removed(self, target: Any, title: str) -> bool:
+        """Swap out the selected poster if it is the notice. True if it was."""
+        # Hashing the thumbnail is far cheaper than listing posters, which is
+        # then only needed to confirm a match.
+        if not target.thumb or self._thumb_sha1(target.thumb) != REMOVED_POSTER_SHA1:
+            return False
+        posters = target.posters()
+        if not any(
+            p.selected
+            and p.ratingKey.startswith("upload://")
+            and p.ratingKey.rsplit("/", 1)[-1] == REMOVED_POSTER_SHA1
+            for p in posters
+        ):
+            return False
+
+        label = title if target.title == title else f"{title} - {target.title}"
+        # Skip other uploads: they came from the same tools that put this one there.
+        replacement = next(
+            (p for p in posters if not p.ratingKey.startswith("upload://")), None
+        )
+        if replacement is None:
+            self.logger.warning(
+                f"'{label}' shows a removed-poster notice and Plex has no other "
+                "poster to switch to."
+            )
+        else:
+            replacement.select()
+            target.unlockPoster()
+            self.logger.info(f"Replaced removed-poster notice on '{label}'.")
+        return True
 
     def get_media_ids_from_plex(
         self, libraries: list[str]

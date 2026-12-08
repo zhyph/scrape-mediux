@@ -143,6 +143,7 @@ Edit `config.json` with your credentials and preferences. Full schema with all d
   "profile_path": "/path/to/chrome_profile",
   "cron": "0 2 * * *",
   "process_all": false,
+  "reset_removed_posters": false,
   "TZ": "Etc/UTC",
   "chromedriver_path": "/path/to/chromedriver",
   "retry_on_yaml_failure": false,
@@ -217,6 +218,7 @@ Edit `config.json` with your credentials and preferences. Full schema with all d
 | `TZ` | — | Timezone for cron and log timestamps. Also settable with `--tz` or the `TZ` environment variable |
 | `process_all` | `false` | Re-process every item, ignoring cache |
 | `retry_on_yaml_failure` | `false` | Reload page and retry if YAML extraction fails |
+| `reset_removed_posters` | `false` | Before each run, switch any movie, show or season showing the MediUX "removed" notice back to a Plex poster, and re-scrape that title |
 | `preferred_users` | `[]` | Mediux usernames to prefer (case-sensitive, checked in order) |
 | `excluded_users` | `[]` | Mediux usernames to skip entirely (case-sensitive) |
 | `discord_webhook_url` | — | Discord webhook URL for run-complete notifications |
@@ -295,6 +297,7 @@ All arguments override their `config.json` counterparts. Only `--config_path` is
 | `--tz` | Timezone for cron and log timestamps, e.g. `Europe/Lisbon`. Also settable via the `TZ` environment variable or the `TZ` key in `config.json` |
 | `--output_dir` | Output directory |
 | `--process_all` | Re-process all items |
+| `--reset_removed_posters` | Replace MediUX removed-poster notices in Plex |
 | `--chromedriver_path` | ChromeDriver path |
 | `--retry_on_yaml_failure` | Retry on YAML extraction failure |
 | `--preferred_users` | Preferred Mediux usernames |

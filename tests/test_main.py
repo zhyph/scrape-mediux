@@ -161,6 +161,7 @@ def _settings_without_cron():
         "headless",
         "process_all",
         "chromedriver_path",
+        "reset_removed_posters",
         "retry_on_yaml_failure",
         "preferred_users",
         "excluded_users",

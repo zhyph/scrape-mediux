@@ -186,6 +186,7 @@ def main():
             "headless": app_settings["headless"],
             "process_all": app_settings["process_all"],
             "chromedriver_path": app_settings["chromedriver_path"],
+            "reset_removed_posters": app_settings["reset_removed_posters"],
             "retry_on_yaml_failure": app_settings["retry_on_yaml_failure"],
             "preferred_users": app_settings["preferred_users"],
             "excluded_users": app_settings["excluded_users"],

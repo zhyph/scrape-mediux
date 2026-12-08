@@ -13,6 +13,7 @@
   "profile_path": "",
   "cron": "",
   "process_all": false,
+  "reset_removed_posters": false,
   "TZ": "Etc/UTC",
   "chromedriver_path": "",
   "retry_on_yaml_failure": false,

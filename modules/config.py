@@ -633,6 +633,12 @@ class ConfigManager:
             help="Retry scraping if YAML extraction fails initially",
         )
 
+        parser.add_argument(
+            "--reset_removed_posters",
+            action=argparse.BooleanOptionalAction,
+            help="Replace MediUX removed-poster notices in Plex (changes posters)",
+        )
+
         # User preferences
         parser.add_argument(
             "--preferred_users",
@@ -905,6 +911,14 @@ class ConfigManager:
                 arg_val=args.retry_on_yaml_failure,
                 env_var_name="RETRY_ON_YAML_FAILURE",
                 config_key="retry_on_yaml_failure",
+                file_config=file_config,
+                default_val=False,
+                is_bool=True,
+            ),
+            "reset_removed_posters": self._resolve_config_value(
+                arg_val=args.reset_removed_posters,
+                env_var_name="RESET_REMOVED_POSTERS",
+                config_key="reset_removed_posters",
                 file_config=file_config,
                 default_val=False,
                 is_bool=True,

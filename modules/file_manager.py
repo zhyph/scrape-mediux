@@ -325,6 +325,30 @@ class FileWriter(CachedService):
 
         return file_name, total_urls
 
+    def prune_entries(self, library: str, keys: set[str]) -> None:
+        """Drop metadata entries from a library's data file so they re-scrape."""
+        file_name = os.path.join(
+            FileSystemConstants.KOMETA_DIR,
+            f"{safe_library_name(library)}{FileSystemConstants.DATA_FILE_SUFFIX}",
+        )
+        if not os.path.exists(file_name):
+            return
+        with open(file_name, encoding="utf-8") as f:
+            data = self.yaml_service.load_from_string(f.read())
+        metadata = data.get("metadata") if data else None
+        if not isinstance(metadata, dict):
+            return
+
+        stale = [k for k in metadata if str(k) in keys]
+        if not stale:
+            return
+        for key in stale:
+            del metadata[key]
+        yaml_string = self.yaml_service.dump_to_string(data)
+        if yaml_string:
+            _atomic_write_text(file_name, yaml_string)
+            self.logger.info(f"Removed {len(stale)} entries from '{file_name}'.")
+
     def copy_to_output_dir(self, output_dir_global: str | None) -> None:
         """
         Copy the generated Kometa files to the user's output directory.

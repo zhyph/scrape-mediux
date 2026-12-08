@@ -521,6 +521,22 @@ def _process_media_phase(
     return result
 
 
+def _reset_removed_posters_phase(plex_url, plex_token, plex_libraries) -> None:
+    """Swap MediUX removed-poster notices out of Plex before YAML is loaded."""
+    from modules.external_services import PlexClient
+    from modules.file_manager import FileWriter
+
+    logger.info("🖼️  Checking Plex for removed-poster notices...")
+    try:
+        affected = PlexClient(plex_url, plex_token).reset_removed_posters(
+            plex_libraries
+        )
+        for lib_name, keys in affected.items():
+            FileWriter().prune_entries(lib_name, keys)
+    except Exception as e:  # noqa: BLE001 - an optional repair must not stop the run
+        logger.error(f"❌ Removed-poster check failed: {e}")
+
+
 def _cleanup_phase(
     context,
     cache_manager,
@@ -767,6 +783,7 @@ def run(
     max_cache_memory_mb=50.0,
     memory_check_interval=100,
     namespace_configs=None,
+    reset_removed_posters=False,
 ):
     """Main execution function.
 
@@ -803,6 +820,11 @@ def run(
         logger.debug(f"Preferred users: {', '.join(preferred_users)}")
     if excluded_users:
         logger.debug(f"Excluded users: {', '.join(excluded_users)}")
+
+    # Must run before setup, which loads the YAML this may prune.
+    plex_ready = plex_url and plex_token and plex_libraries
+    if reset_removed_posters and plex_ready and not mediux_url:
+        _reset_removed_posters_phase(plex_url, plex_token, plex_libraries)
 
     # Phase 1: setup and configuration
     intelligent_cache_manager = _setup_phase(context, cache_manager, plex_libraries)
