@@ -118,21 +118,6 @@ class TestScraperContext:
         ctx.new_data["Movies"]["348"] = "yaml"
         assert ctx.new_data["Movies"] == {"348": "yaml"}
 
-    def test_clear_all_resets_every_list(self):
-        """Cron mode reuses the process, so leftover state would leak between runs."""
-        ctx = ScraperContext()
-        ctx.new_data["Movies"]["348"] = "yaml"
-        ctx.updated_titles_list.append(("Alien", "TMDB: 348", "348", "movie"))
-        ctx.cache["k"] = "v"
-        ctx.folder_bulk_data["Movies"] = {}
-
-        ctx.clear_all()
-
-        assert ctx.new_data == {}
-        assert ctx.updated_titles_list == []
-        assert ctx.cache == {}
-        assert ctx.folder_bulk_data == {}
-
     def test_instances_do_not_share_state(self):
         a, b = ScraperContext(), ScraperContext()
         a.updated_titles_list.append(("x", "y", "z", "movie"))

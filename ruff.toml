@@ -28,17 +28,13 @@ select = [
 ]
 
 ignore = [
-    # This is a scraper against a third-party site that returns user-submitted
+    # This tool consumes a third-party service full of user-submitted
     # content. Broad `except Exception` is a deliberate resilience choice in
-    # the scrape, cache and file paths: one malformed item must not abort a
+    # the fetch, cache and file paths: one malformed item must not abort a
     # 1300-item run. Every such site logs the exception rather than swallowing
     # it silently. Narrowing them individually is worthwhile but is a
     # behavioural change, not a lint fix.
     "BLE001",
-    # `from selenium.webdriver.support import expected_conditions as EC` is the
-    # universal Selenium convention; renaming it would make the code harder to
-    # read, not easier.
-    "N812",
     # `_StopLoop` is a control-flow signal, not an error condition, so the
     # "Error" suffix would misdescribe it.
     "N818",

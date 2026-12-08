@@ -106,7 +106,6 @@ class ScraperContext:
     def __init__(self):
         """Initialize scraper context with default empty state."""
         self.new_data = defaultdict(dict)  # Stores new data collected during scraping
-        self.cache = {}  # TMDB cache for API responses
         self.folder_bulk_data = {}  # Bulk data loaded from YAML files
         self.updated_titles_list = []  # List of titles that were updated
         self.mediux = None  # MediuxClient for this run
@@ -115,21 +114,6 @@ class ScraperContext:
     def clear_new_data(self) -> None:
         """Clear all new data."""
         self.new_data.clear()
-
-    def clear_cache(self) -> None:
-        """Clear all cache data."""
-        self.cache.clear()
-
-    def clear_folder_bulk_data(self) -> None:
-        """Clear all folder bulk data."""
-        self.folder_bulk_data.clear()
-
-    def clear_all(self) -> None:
-        """Clear all state data."""
-        self.clear_new_data()
-        self.clear_cache()
-        self.clear_folder_bulk_data()
-        self.updated_titles_list.clear()
 
 
 class YAMLService:
@@ -210,7 +194,6 @@ class HttpConstants:
 
     # (connect, read) tuple form for callers that want separate budgets.
     REQUEST_TIMEOUT_TUPLE = (CONNECT_TIMEOUT, READ_TIMEOUT)
-    LIBRARY_SCAN_TIMEOUT_TUPLE = (CONNECT_TIMEOUT, LIBRARY_SCAN_TIMEOUT)
 
 
 class MediuxConfig:
@@ -251,7 +234,6 @@ class FileSystemConstants:
     # existing install keeps finding the data it already has.
     OUTPUT_DIR_DEFAULT = "./out"
     KOMETA_DIR = "./out/kometa"
-    CONFIG_FILE_DEFAULT = "./config.json"
 
     # File extensions and patterns
     DATA_FILE_SUFFIX = "_data.yml"

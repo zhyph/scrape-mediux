@@ -2,16 +2,6 @@ FROM python:3.12-alpine AS builder
 
 WORKDIR /app
 
-# Install build dependencies for packages that require compilation (like psutil).
-# This stage is discarded entirely, only /opt/venv is copied forward, so there is
-# no point in uninstalling the toolchain again afterwards.
-RUN apk add --no-cache \
-  gcc \
-  python3-dev \
-  musl-dev \
-  linux-headers && \
-  rm -rf /var/cache/apk/*
-
 RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 

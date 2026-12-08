@@ -82,20 +82,6 @@ def test_filter_yaml_data_by_paths_does_not_fall_back_to_unfiltered_data():
     assert result != yaml_data
 
 
-# Real MediUX output for a multi-movie collection set (Prometheus / Alien:
-# Covenant, https://mediux.pro/sets/25345), captured from a live scrape on
-# 2026-08-25. Mediux emits the second entry at indent 2 while the first
-# entry's body sits at indent 4, which matches no open block level and makes
-# the document unparseable as-is.
-MEDIUX_COLLECTION_SET_YAML = (
-    "70981: # Prometheus (2012) Poster by willtong93 on MediUX. https://mediux.pro/sets/25345\n"
-    "    url_poster: https://api.mediux.pro/assets/3698485a-23da-4989-9db9-38d684ed7e83\n"
-    "\n"
-    "  126889: # Alien: Covenant (2017) Poster by willtong93 on MediUX. https://mediux.pro/sets/25345\n"
-    "    url_poster: https://api.mediux.pro/assets/fe87ab06-509a-4a6e-b56b-96bf59e0b1bf\n"
-)
-
-
 # A realistic single-item Mediux document: the set-URL comment rides on the
 # top-level media-ID key, which is what feeds out/ppsh-bulk.txt.
 MEDIUX_ITEM_WITH_COMMENT = (
@@ -185,20 +171,3 @@ def test_set_url_extractor_still_finds_the_url_after_filtering():
     assert SetURLExtractor().extract_set_urls(yaml_data=buf.getvalue()) == {
         "https://mediux.pro/sets/29153"
     }
-
-
-# A TV collection set: two shows sharing one set, each with season/episode
-# artwork, and the second entry misindented the way Mediux emits them.
-MEDIUX_TV_COLLECTION_SET_YAML = (
-    "357847: # Undone (2019) Collection by X on MediUX. https://mediux.pro/sets/28371\n"
-    "    url_poster: https://api.mediux.pro/assets/aaa\n"
-    "    seasons:\n"
-    "      1:\n"
-    "        url_poster: https://api.mediux.pro/assets/bbb\n"
-    "        episodes:\n"
-    "          1:\n"
-    "            url_poster: https://api.mediux.pro/assets/ccc\n"
-    "\n"
-    "  123456: # Another Show (2021) by X on MediUX. https://mediux.pro/sets/28372\n"
-    "    url_poster: https://api.mediux.pro/assets/ddd\n"
-)
