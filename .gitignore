@@ -3,6 +3,7 @@ config.json
 *venv
 profile
 *.log
+*.log.*
 main.py.backup
 output/**/*
 .sonar
